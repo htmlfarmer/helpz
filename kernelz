@@ -3197,13 +3197,18 @@ toolchain_scan() {
         # pulls pahole, so neither arrives on its own. Without them the build
         # compiles for 30-90 min and then aborts at the PACKAGE step, having
         # spent all that time on a gap a 10-second scan could have seen.
-        deb)    need=(build-essential bc flex bison libssl-dev libelf-dev dwarves
+        # gawk too, and NOT as an afterthought: scripts/Makefile.vmlinux runs
+        # `gawk -f generate_builtin_ranges.awk` by that exact name at the END
+        # of the link (modules.builtin.ranges). A box with only mawk compiles
+        # for 30-90 min and then dies at "gawk: not found" — the most
+        # expensive possible place for a gap a 10-second scan could see.
+        deb)    need=(build-essential bc flex bison gawk libssl-dev libelf-dev dwarves
                       rsync cpio dpkg-dev libncurses-dev git curl
                       debhelper libdw-dev) ;;
-        rpm)    need=(gcc make bc flex bison openssl-devel elfutils-libelf-devel
+        rpm)    need=(gcc make bc flex bison gawk openssl-devel elfutils-libelf-devel
                       dwarves rsync cpio rpm-build ncurses-devel git) ;;
-        pacman) need=(base-devel bc flex bison openssl libelf rsync cpio pahole ncurses git) ;;
-        *)      warnf "BuildToolchain" "unrecognized package manager — verify gcc/make/bc/flex/bison/openssl/elf manually" \
+        pacman) need=(base-devel bc flex bison gawk openssl libelf rsync cpio pahole ncurses git) ;;
+        *)      warnf "BuildToolchain" "unrecognized package manager — verify gcc/make/bc/flex/bison/gawk/openssl/elf manually" \
                     "see https://docs.kernel.org/build/initializing.html"; BUILD_FLAVOR=plain; return 0 ;;
     esac
     [[ "$mgr" == "deb" ]] && BUILD_FLAVOR=deb
@@ -3349,7 +3354,10 @@ if [ "\${1:-}" = "--jobs" ] && [ -n "\${2:-}" ]; then JOBS="\$2"; fi
 # where a missing flex/bison used to surface 155 MB and a minute later as a
 # bare "flex: not found" with no hint of what to install. This script is also
 # offered for hand-running (NEXT STEPS), so it carries its own guard.
-NEED_TOOLS="gcc make flex bison openssl tar xz curl"
+# gawk is checked by NAME, not assumed from awk: the kernel's build runs
+# 'gawk -f scripts/generate_builtin_ranges.awk' at the end of the link, so
+# a box with only mawk would compile for an hour and die on the last step.
+NEED_TOOLS="gcc make flex bison gawk openssl tar xz curl"
 MISSING_TOOLS=""
 for _t in \$NEED_TOOLS; do
     command -v "\$_t" >/dev/null 2>&1 || MISSING_TOOLS="\$MISSING_TOOLS \$_t"
@@ -3357,7 +3365,7 @@ done
 if [[ -n "\$MISSING_TOOLS" ]]; then
     echo "  ✗ missing build tools:\$MISSING_TOOLS" >&2
     echo "  ↳ install the build toolchain, then re-run this script:" >&2
-    echo "      ${TOOLCHAIN_INSTALL_HINT:-sudo apt-get install -y build-essential flex bison libssl-dev libelf-dev dwarves libncurses-dev}" >&2
+    echo "      ${TOOLCHAIN_INSTALL_HINT:-sudo apt-get install -y build-essential flex bison gawk libssl-dev libelf-dev dwarves libncurses-dev}" >&2
     exit 1
 fi
 echo "── [0/3] toolchain preflight ok (\$NEED_TOOLS)"
@@ -3510,6 +3518,10 @@ build_classify() {
 build_tool_pkg() {
     case "$1" in
         flex) echo flex ;;          bison) echo bison ;;        bc) echo bc ;;
+        # The kernel build calls gawk by name (generate_builtin_ranges.awk,
+        # objdump-func, klp-build) — mapping it means the auto-retry installs
+        # it instead of giving up on the last step of an hour-long link.
+        gawk) echo gawk ;;
         perl) echo perl ;;          python3|python) echo python3 ;;
         make) echo make ;;          gcc|cc) echo gcc ;;
         ld|as|objcopy|nm|strip|ranlib) echo binutils ;;
