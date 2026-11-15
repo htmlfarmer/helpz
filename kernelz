@@ -3462,6 +3462,10 @@ EOS
 # and RETRIED automatically. make is incremental, so a retry resumes from the
 # objects already compiled instead of spending the 90 minutes again.
 BUILD_MAX_TRIES=3
+# How many passes actually RAN (1 when the first try fails and nothing is
+# auto-fixable). Reported instead of BUILD_MAX_TRIES: "failed after 3
+# attempt(s)" for a run that stopped on pass 1 reads like two silent retries.
+BUILD_TRIES_USED=0
 
 build_log_path() { printf '%s\n' "${BUILD_SCRIPT%.sh}.log"; }
 
@@ -3633,6 +3637,7 @@ build_compile() {
     args=(--jobs "$jobs")
 
     while true; do
+        BUILD_TRIES_USED=$attempt
         (( attempt > 1 )) && info "retry #$((attempt - 1)) — resuming; make skips everything already compiled"
         printf "  ${C_DIM}\$ %s bash %s --jobs %s  ${C_DIM}(every line logged to %s)${C_RESET}\n" \
             "$SUDO" "$BUILD_SCRIPT" "$jobs" "$BUILD_LOG"
@@ -3856,7 +3861,8 @@ cmd_build() {
         [[ -n "$TOOLCHAIN_FIX_CMD" ]] && bf_fix="missing toolchain: $TOOLCHAIN_FIX_CMD — install it, then re-run (the download and every object already built are kept)"
         [[ "$BUILD_LAST_ERR" == *"No rule to make target"* ]] && bf_fix="the config references a file this source tree does not have (a distro packaging path such as debian/canonical-certs.pem) — kernelz clears it and retries; if it still failed, set that key to \"\" by hand in $(build_tree_dir)/.config and re-run"
         build_compile "$JOBS_N" || {
-            critf "BuildFail" "compile failed after ${BUILD_MAX_TRIES} attempt(s) — nothing was installed, you remain on $REL" \
+            local tries="${BUILD_TRIES_USED:-1}"; (( tries < 1 )) && tries=1
+            critf "BuildFail" "compile failed after ${tries} attempt(s) — nothing was installed, you remain on $REL" \
                 "$bf_fix"
             emit_verdict
         }
