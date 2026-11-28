@@ -1798,6 +1798,22 @@ run_dd() {
 # behind, e.g. "No space left on device") always shows at the tail; the head
 # carries the partition table and the image signature; the middle catches a
 # mid-write stall. Reads 24 MB instead of 1.3 GB — seconds, not minutes.
+# flush_target_cache <dev> — empty the STICK's own write cache.
+#
+# `sync` only empties the HOST's buffers; whatever the controller is still
+# holding makes a compare read stale bytes and call a good stick corrupt.
+# run_dd writes with conv=fsync, but a verify that runs later — or against a
+# stick written by something else — cannot assume that, so both the write
+# path and the standalone --status --verify path flush first.
+flush_target_cache() {
+    local dev="$1"
+    if sudo_run blockdev --flushbufs "$dev" 2>/dev/null; then
+        ok "device write cache flushed ($dev)"
+    else
+        info "blockdev --flushbufs unavailable on $dev — relying on the flush that already ran"
+    fi
+}
+
 quick_verify() {
     local iso="$1" dev="$2" chunk=8388608 o name bad=0
     local total="$ISO_SIZE"
@@ -1851,7 +1867,14 @@ full_verify() {
             sleep 1
           done ) & vspin=$!
     fi
-    if sudo_run cmp -n "$ISO_SIZE" "$iso" "$dev" >/dev/null 2>&1; then rc=0; else rc=1; fi
+    # Keep what cmp says instead of throwing it away. "does not match" alone
+    # cannot tell a stick that LOST the write from one holding an older
+    # image — and the offset is what separates a fake-capacity drive (stops
+    # storing partway through) from a stale one (matches at the head, not the
+    # tail).
+    local cmpout=""
+    rc=0
+    cmpout=$(sudo_run cmp -n "$ISO_SIZE" "$iso" "$dev" 2>&1) || rc=$?
     if [[ -n "$vspin" ]]; then
         kill "$vspin" 2>/dev/null; wait "$vspin" 2>/dev/null || true
         printf '\r\033[K'
@@ -1863,6 +1886,14 @@ full_verify() {
     fi
     critf "disk_io_errors" "$dev does NOT match $(basename "$iso")" \
         "it is stale, truncated, or holds a different image — re-run bootablez to rewrite it"
+    local where first
+    where=$(printf '%s\n' "$cmpout" | head -2 | tr '\n' ' ')
+    first=$(printf '%s' "$cmpout" | sed -n 's/.*byte \([0-9][0-9]*\).*/\1/p' | head -1)
+    [[ -n "$where" ]] && printf "  ${C_DIM}%s${C_RESET}\n" "$where"
+    if [[ "$first" =~ ^[0-9]+$ ]] && (( first > 1 )); then
+        printf "  ${C_DIM}the first %s match, then they diverge — a stick that stops storing near that point is fake-capacity or failing${C_RESET}\n" \
+            "$(humansize $(( first - 1 )))"
+    fi
     return 1
 }
 
@@ -1967,6 +1998,8 @@ verify_write() {
     fi
     sync
     ok "buffers flushed to $TARGET"
+
+    flush_target_cache "$TARGET"
 
     if (( VERIFY_FULL )); then
         full_verify "$ISO" "$TARGET"
@@ -2205,6 +2238,7 @@ run_byte_verify() {
     normalize_target
     check_target
     ensure_sudo
+    flush_target_cache "$TARGET"
 
     if (( VERIFY_FULL )); then
         full_verify "$ISO" "$TARGET"
