@@ -985,9 +985,65 @@ PY
         _macos_build_abort "the payload (InstallESD.dmg) did not reach SharedSupport — the install could not run"
         return 1
     fi
+    # Bless the volume — the one thing a copy can never carry.
+    #
+    # Apple's createinstallmedia runs bless(8), which writes the CNID of the
+    # system folder holding boot.efi into finderInfo[0] of the VOLUME HEADER.
+    # That is volume metadata, not a file, so cp transfers none of it: an
+    # assembled volume keeps finderInfo[0] = 0 while Apple's own BaseSystem
+    # reads 34, and a Mac handed a volume full of boot files with no blessing
+    # answers with the prohibitory sign and stops.
+    #
+    # The folder is not guessed. The source volume is mounted right here, so
+    # take ITS header's CNID, find which candidate path actually owns that
+    # CNID, and resolve the same path in the destination.
+    local bless_src bless_path="" bless_cnid=0 cand cn
+    bless_src=$(python3 - "$raw" "$raw_off" <<'PY' 2>/dev/null
+import struct, sys
+try:
+    with open(sys.argv[1], 'rb') as f:
+        f.seek(int(sys.argv[2]) + 1024 + 80)
+        print(struct.unpack('>I', f.read(4))[0])
+except Exception:
+    print(0)
+PY
+)
+    if [[ "$bless_src" =~ ^[0-9]+$ ]] && (( bless_src > 16 )); then
+        for cand in "/System/Library/CoreServices" "/System/Library" "/System" \
+                    "/Applications" "/Install macOS High Sierra.app" "/"; do
+            [[ -e "$mnt_base$cand" ]] || continue
+            cn=$(sudo_run stat -c %i -- "$mnt_base$cand" 2>/dev/null)
+            if [[ "$cn" == "$bless_src" ]]; then bless_path="$cand"; break; fi
+        done
+    fi
+    [[ -n "$bless_path" ]] || bless_path="/System/Library/CoreServices"
+    bless_cnid=$(sudo_run stat -c %i -- "$mnt_out$bless_path" 2>/dev/null || echo 0)
+    [[ "$bless_cnid" =~ ^[0-9]+$ ]] || bless_cnid=0
+
     sudo_run umount "$mnt_out"
     sudo_run umount "$mnt_base"
     sudo_run rm -rf "$mnt_base" "$mnt_out"
+
+    # Write it back only now: the kernel rewrites the whole volume header on
+    # unmount, so patching before that would simply be undone. This edits the
+    # volume file directly — the layout step dd's it into the image next.
+    if (( bless_cnid > 16 )); then
+        info "macos: blessing $bless_path (finderInfo[0] = $bless_cnid)"
+        python3 - "$vol" "$bless_cnid" <<'PY'
+import struct, sys
+path, cnid = sys.argv[1], int(sys.argv[2])
+with open(path, 'r+b') as f:
+    f.seek(1024 + 80)
+    old = struct.unpack('>I', f.read(4))[0]
+    f.seek(1024 + 80)
+    f.write(struct.pack('>I', cnid))
+    f.flush()
+print(f'  volume header finderInfo[0]: {old} -> {cnid}')
+PY
+    else
+        warn "macos: could not resolve the blessed folder — without it the Mac will not boot this volume"
+        return 1
+    fi
 
     # the unwrapped recovery volume has been copied into the new one — it
     # only served to build it, and it is a gigabyte the disk gets back
