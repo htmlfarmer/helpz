@@ -148,6 +148,7 @@ MACOS_LIST=0
 MACOS_DOWNLOAD=0
 MACOS_BUILD=0
 VERIFY_MACOS=0
+DIAGNOSE=0
 MACOS_VER=""
 # the distribution to fetch an installer ISO for, and the flag that lists them
 DISTRO=""
@@ -194,6 +195,7 @@ while [[ $i -lt $# ]]; do
     --macos-build) i=$((i+1)); MACOS_BUILD=1; MACOS_VER="${ARGS[$i]:-}" ;;
     --macos)      MACOS_LIST=1 ;;
     --verify-macos) VERIFY_MACOS=1 ;;
+    --diagnose)   DIAGNOSE=1 ;;
     --distro=*)   DISTRO="${arg#--distro=}" ;;
     --distro)     i=$((i+1)); DISTRO="${ARGS[$i]:-}" ;;
     --distro-list) DISTRO_LIST=1 ;;
@@ -244,6 +246,8 @@ USAGE
   ./bootablez --macos-build 10.13        Assemble a bootable offline macOS image
   ./bootablez --verify-macos --device /dev/sdX
                                          Is there really an installer on this stick?
+  ./bootablez --diagnose --device /dev/sdX
+                                         What's wrong, and the one line to fix it
   ./bootablez --distro ubuntu            Fetch a distro's installer ISO and write it
   ./bootablez --distro-list              Which distro images are on offer
   ./bootablez --windows-boots Windows.iso --device /dev/sdX
@@ -313,6 +317,11 @@ OPTIONS
                     Mount the stick read-only and check that the installer
                     app, its payload and boot.efi are actually on it — the
                     answer to "will this come up as damaged?"
+  --diagnose --device=DEV
+                    Read-only health check: is the image built, blessed and
+                    journaled, did the last write cover it, is the stick
+                    reading 0 B, do the bytes match — then the ONE command
+                    to run next, or "nothing to do, boot it".
   --distro=NAME    Fetch that distribution's installer ISO (verified against
                     the distribution's published checksum) and write it
   --distro-list    List the installer images the supported distributions offer
@@ -2752,7 +2761,7 @@ fi
 # this guard the menu swallowed them and emit_verdict exited before their
 # own code was ever reached (the macOS route was unreachable from a flag).
 if [[ -z "$ISO" && -z "$TARGET" ]] \
-   && (( ! MACOS_LIST && ! MACOS_DOWNLOAD && ! MACOS_BUILD && ! VERIFY_MACOS )) \
+   && (( ! MACOS_LIST && ! MACOS_DOWNLOAD && ! MACOS_BUILD && ! VERIFY_MACOS && ! DIAGNOSE )) \
    && [[ -z "$DISTRO" ]] \
    && (( ! DISTRO_LIST && ! WINDOWS_USB && ! WINDOWS_BOOTS )) \
    && (( ! HISTORY_ONLY )); then
@@ -2910,14 +2919,21 @@ fi
 # boot, because the payload inside is compressed. And the FULL offline
 # installer needs the OS payload inside the HFS+ volume, which no dd can do.
 # These flags handle both, using Apple's own catalog as the source of truth.
-if (( MACOS_LIST || MACOS_DOWNLOAD || MACOS_BUILD || VERIFY_MACOS )); then
+if (( MACOS_LIST || MACOS_DOWNLOAD || MACOS_BUILD || VERIFY_MACOS || DIAGNOSE )); then
     declare -F macos_list >/dev/null 2>&1 \
         || usage_abort "this build has no macOS support (lib/macos.sh is missing)"
 
     # --verify-macos: is there actually an INSTALLER on this stick? The
     # volume is mounted read-only and the app, its payload and boot.efi are
     # checked — the things the Mac goes looking for while you hold Option.
-    if (( VERIFY_MACOS )); then
+    # --diagnose: the whole loop we used to do by hand — is the image built,
+    # blessed and journaled, did the last write cover it, is the stick
+    # reading 0 B (the previous run ejected it), do the bytes match — ending
+    # in the ONE command to run next, or in "nothing to do, boot it".
+    if (( DIAGNOSE )); then
+        macos_diagnose "$TARGET"
+        emit_verdict
+    elif (( VERIFY_MACOS )); then
         [[ -n "$TARGET" ]] || usage_abort "--verify-macos needs a device: --verify-macos --device /dev/sdX"
         section "MACOS INSTALLER · VERIFY CONTENTS"
         normalize_target

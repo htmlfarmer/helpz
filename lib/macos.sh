@@ -1127,6 +1127,152 @@ PY
 # payload, and the boot loader. Returns non-zero when a required check fails.
 #
 # Needs root (it mounts read-only); the caller runs ensure_sudo first.
+# macos_diagnose [device] — one run that says what to do next.
+#
+# The loop this replaces was done by hand: is there an image, is it blessed
+# and journaled, did the last write cover it, is the stick reading 0 B (the
+# previous run EJECTED it — an ejected stick reports no size until it is
+# physically reseated), and do the bytes actually match. Each answer picks a
+# different next step, so it ends with the ONE command to run — or with
+# "nothing to do, boot it". Read-only apart from the byte compare.
+macos_diagnose() {
+    local dev="${1:-}"
+    [[ -n "$dev" && "$dev" != /dev/* ]] && dev="/dev/$dev"
+    section "DIAGNOSE · macOS INSTALLER USB"
+    local dothis="" img pstart vh attr fc fo bless isize=0
+
+    # ── the image ────────────────────────────────────────────────
+    img=$(ls -t "$(macos_dir)"/*/macos-*.img 2>/dev/null | head -1)
+    if [[ -z "$img" ]]; then
+        printf "    ${C_RED}✗${C_RESET} %-16s none assembled yet\n" "image"
+        dothis="$SCRIPT_DIR/bootablez --macos-build 10.13 --device ${dev:-/dev/sdX} --verify"
+    else
+        isize=$(stat -c %s -- "$img" 2>/dev/null || echo 0)
+        printf "    ${C_GREEN}✓${C_RESET} %-16s %s · %s · built %s\n" \
+            "image" "$(basename -- "$img")" "$(humansize "$isize")" \
+            "$(stat -c '%y' -- "$img" 2>/dev/null | cut -c1-16)"
+
+        pstart=$(sfdisk -d "$img" 2>/dev/null | sed -n 's/^.*: start=[ ]*\([0-9][0-9]*\).*/\1/p' | head -1)
+        [[ "$pstart" =~ ^[0-9]+$ ]] || pstart=2048
+        vh=$(python3 - "$img" "$pstart" <<'PY' 2>/dev/null
+import struct, sys
+try:
+    with open(sys.argv[1], 'rb') as f:
+        f.seek(int(sys.argv[2]) * 512 + 1024)
+        h = f.read(88)
+    attr = struct.unpack('>I', h[4:8])[0]
+    fc, fo = struct.unpack('>II', h[32:40])
+    bless = struct.unpack('>I', h[80:84])[0]
+    print(attr, fc, fo, bless)
+except Exception:
+    print('0 0 0 0')
+PY
+)
+        read -r attr fc fo bless <<< "$vh"
+        [[ "$attr" =~ ^[0-9]+$ ]] || attr=0
+        [[ "$fc" =~ ^[0-9]+$ ]] || fc=0
+        [[ "$bless" =~ ^[0-9]+$ ]] || bless=0
+
+        if (( attr & (1 << 13) )); then
+            printf "    ${C_GREEN}✓${C_RESET} %-16s Mac OS Extended (Journaled)\n" "format"
+        else
+            printf "    ${C_YELLOW}!${C_RESET} %-16s NOT journaled — an installer must be\n" "format"
+            dothis="$SCRIPT_DIR/bootablez --macos-build 10.13 --device ${dev:-/dev/sdX} --verify"
+        fi
+        if (( bless > 16 )); then
+            printf "    ${C_GREEN}✓${C_RESET} %-16s finderInfo[0] = %s — the Mac can start from it\n" "blessed" "$bless"
+        else
+            printf "    ${C_RED}✗${C_RESET} %-16s finderInfo[0] = 0 — the Mac answers with the prohibitory sign\n" "blessed"
+            dothis="$SCRIPT_DIR/bootablez --macos-build 10.13 --device ${dev:-/dev/sdX} --verify"
+        fi
+        if (( fc >= 10000 )); then
+            printf "    ${C_GREEN}✓${C_RESET} %-16s %s files / %s folders\n" "contents" "$fc" "$fo"
+        else
+            printf "    ${C_RED}✗${C_RESET} %-16s only %s files — recovery only, no payload\n" "contents" "$fc"
+            dothis="$SCRIPT_DIR/bootablez --macos-build 10.13 --device ${dev:-/dev/sdX} --verify"
+        fi
+    fi
+
+    # ── the last write ───────────────────────────────────────────
+    local when bytes
+    when=$(tail -1 "$WRITE_HISTORY" 2>/dev/null | cut -f1)
+    bytes=$(tail -1 "$WRITE_HISTORY" 2>/dev/null | cut -f4)
+    if [[ "$when" =~ ^[0-9]+$ && "$bytes" =~ ^[0-9]+$ ]] && (( bytes > 0 )); then
+        printf "    ${C_GREEN}✓${C_RESET} %-16s %s · %s written\n" "last write" \
+            "$(date -d "@$when" '+%m-%d %H:%M' 2>/dev/null)" "$(humansize "$bytes")"
+        if [[ -n "$img" ]] && (( isize > 0 && bytes < isize )); then
+            printf "    ${C_RED}✗${C_RESET} %-16s the last write never reached the end of the image\n" "coverage"
+            dothis="$SCRIPT_DIR/bootablez --iso $img --device ${dev:-/dev/sdX} --verify"
+        fi
+    else
+        printf "    ${C_YELLOW}!${C_RESET} %-16s nothing recorded yet\n" "last write"
+    fi
+
+    # ── the stick ────────────────────────────────────────────────
+    if [[ -z "$dev" ]]; then
+        (( ${#CAND[@]} == 1 )) && dev="${CAND[0]}"
+    fi
+    if [[ -z "$dev" ]]; then
+        printf "    ${C_YELLOW}!${C_RESET} %-16s pass --device /dev/sdX\n" "stick"
+        printf "\n  ${C_BOLD}DO THIS:${C_RESET} ${C_BOLD}%s --diagnose --device /dev/sdX${C_RESET}\n" "$SCRIPT_DIR/bootablez"
+        return 0
+    fi
+
+    local size label lab=""
+    size=$(lsblk1 -dbno SIZE "$dev" 2>/dev/null)
+    label=$(lsblk1 -dn -o LABEL "$dev" 2>/dev/null)
+    if [[ -z "$size" || "$size" -eq 0 ]]; then
+        printf "    ${C_RED}✗${C_RESET} %-16s reads 0 B — the kernel has the node, not the medium\n" "$dev"
+        printf "      ${C_DIM}the last run EJECTED it; an ejected stick reports 0 B until it is reseated${C_RESET}\n"
+        printf "\n  ${C_BOLD}DO THIS:${C_RESET} unplug $dev, plug it back in, then run:\n"
+        printf "    ${C_BOLD}%s --diagnose --device %s${C_RESET}\n" "$SCRIPT_DIR/bootablez" "$dev"
+        return 0
+    fi
+    [[ -n "$label" ]] && lab=" · \"$label\""
+    printf "    ${C_GREEN}✓${C_RESET} %-16s %s%s\n" "$dev" "$(humansize "$size")" "$lab"
+
+    # ── do the bytes actually match? ─────────────────────────────
+    if [[ -z "$img" ]]; then
+        printf "\n  ${C_BOLD}DO THIS:${C_RESET} ${C_BOLD}%s${C_RESET}\n" "$dothis"
+        return 0
+    fi
+    ISO="$img"
+    ISO_SIZE="$isize"
+
+    # Root is only needed for the compare, and a diagnose must not abort —
+    # or worse, claim it "refused to write" something it was never going to
+    # write. Report the half it could check and say how to get the rest.
+    local can_root=0
+    if (( EUID == 0 )) || sudo -n true 2>/dev/null; then
+        can_root=1
+    elif (( INTERACTIVE )); then
+        printf "  ${C_DIM}reading the stick needs root — your password next${C_RESET}\n"
+        sudo -v 2>/dev/null && can_root=1
+    fi
+    if (( ! can_root )); then
+        printf "    ${C_YELLOW}!${C_RESET} %-16s skipped — needs root; run this in a terminal\n" "byte compare"
+        if [[ -n "$dothis" ]]; then
+            printf "\n  ${C_BOLD}DO THIS:${C_RESET} ${C_BOLD}%s${C_RESET}\n" "$dothis"
+        else
+            printf "\n  ${C_DIM}the checks above all passed — re-run with sudo to compare the bytes${C_RESET}\n"
+        fi
+        return 0
+    fi
+
+    flush_target_cache "$dev"
+    quick_verify "$ISO" "$dev"
+
+    if (( VERIFIED )); then
+        printf "\n  ${C_GREEN}${C_BOLD}READY TO BOOT${C_RESET} — $dev holds a blessed, journaled installer\n"
+        printf "    take it to the Mac and hold ${C_BOLD}Option (⌥)${C_RESET} while powering on,\n"
+        printf "    then pick ${C_BOLD}Install macOS High Sierra${C_RESET}\n"
+        return 0
+    fi
+    dothis="$SCRIPT_DIR/bootablez --iso $img --device $dev --verify"
+    printf "\n  ${C_BOLD}DO THIS:${C_RESET} ${C_BOLD}%s${C_RESET}\n" "$dothis"
+    return 1
+}
+
 macos_verify_stick() {
     local dev="$1"
     [[ -b "$dev" ]] || return 0
