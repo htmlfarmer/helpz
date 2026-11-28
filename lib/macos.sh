@@ -1213,14 +1213,26 @@ PY
         (( ${#CAND[@]} == 1 )) && dev="${CAND[0]}"
     fi
     if [[ -z "$dev" ]]; then
-        printf "    ${C_YELLOW}!${C_RESET} %-16s pass --device /dev/sdX\n" "stick"
-        printf "\n  ${C_BOLD}DO THIS:${C_RESET} ${C_BOLD}%s --diagnose --device /dev/sdX${C_RESET}\n" "$SCRIPT_DIR/bootablez"
+        # A stick that reads 0 B never reaches CAND, so the common case — the
+        # previous run ejected it — would otherwise just say "pass --device".
+        if (( USB_SEEN )); then
+            printf "    ${C_RED}✗${C_RESET} %-16s attached but unusable (it reads 0 B)\n" "stick"
+            printf "      ${C_DIM}the last run EJECTED it; an ejected stick reports 0 B until it is reseated${C_RESET}\n"
+            printf "\n  ${C_BOLD}DO THIS:${C_RESET} unplug it, plug it back in, then run:\n"
+            printf "    ${C_BOLD}%s --diagnose${C_RESET}\n" "$SCRIPT_DIR/bootablez"
+        else
+            printf "    ${C_YELLOW}!${C_RESET} %-16s pass --device /dev/sdX\n" "stick"
+            printf "\n  ${C_BOLD}DO THIS:${C_RESET} ${C_BOLD}%s --diagnose --device /dev/sdX${C_RESET}\n" "$SCRIPT_DIR/bootablez"
+        fi
         return 0
     fi
 
     local size label lab=""
     size=$(lsblk1 -dbno SIZE "$dev" 2>/dev/null)
-    label=$(lsblk1 -dn -o LABEL "$dev" 2>/dev/null)
+    # NOT lsblk1: that helper strips ALL whitespace, so a label of
+    # "Install macOS High Sierra" came back as "InstallmacOSHighSierra" and
+    # could never be matched against anything.
+    label=$(lsblk -dn -o LABEL "$dev" 2>/dev/null | head -1)
     if [[ -z "$size" || "$size" -eq 0 ]]; then
         printf "    ${C_RED}✗${C_RESET} %-16s reads 0 B — the kernel has the node, not the medium\n" "$dev"
         printf "      ${C_DIM}the last run EJECTED it; an ejected stick reports 0 B until it is reseated${C_RESET}\n"
@@ -1323,7 +1335,14 @@ PY
 )
     sig="${vh%% *}"; attr="${vh##* }"
     [[ "$attr" =~ ^[0-9]+$ ]] || attr=0
-    if [[ "$sig" == "H+" || "$sig" == "HX" ]]; then
+    if [[ -z "$vh" ]]; then
+        # An EMPTY answer means the read never happened (no root, sudo
+        # declined). Printing "no HFS+ volume header" blamed the stick for a
+        # check that never ran — which is exactly how a good stick came back
+        # as broken.
+        printf "    ${C_YELLOW}!${C_RESET} %-24s could not read the volume header — this check did not run\n" "filesystem"
+        bad=1
+    elif [[ "$sig" == "H+" || "$sig" == "HX" ]]; then
         if (( attr & (1 << 13) )); then
             printf "    ${C_GREEN}✓${C_RESET} %-24s %s\n" "filesystem" "Mac OS Extended (Journaled)"
         else
@@ -1336,7 +1355,7 @@ PY
     fi
 
     # 3. the name the Startup Manager will show
-    label=$(lsblk1 -dn -o LABEL "$part" 2>/dev/null)
+    label=$(lsblk -dn -o LABEL "$part" 2>/dev/null | head -1)
     if [[ "$label" == Install* ]]; then
         printf "    ${C_GREEN}✓${C_RESET} %-24s %s\n" "volume name" "$label"
     elif [[ -n "$label" ]]; then

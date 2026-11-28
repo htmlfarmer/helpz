@@ -2008,6 +2008,15 @@ verify_write() {
     sync
     ok "buffers flushed to $TARGET"
 
+    # The write takes twenty minutes; sudo's ticket lasts five. Every
+    # sudo_run AFTER the write used to re-prompt, and a password prompt that
+    # lands inside a compare makes cmp FAIL — which reports a good stick as
+    # corrupt. Ask now, while there is a terminal to ask on.
+    if (( EUID != 0 )) && (( INTERACTIVE )); then
+        printf "  ${C_DIM}reading the stick back needs root — your password next${C_RESET}\n"
+        sudo -v || info "could not refresh sudo — the checks below will prompt again"
+    fi
+
     flush_target_cache "$TARGET"
 
     if (( VERIFY_FULL )); then
