@@ -43,9 +43,9 @@ macimg_script() {
     dir=$(macos_dir 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}")
     mkdir -p "$dir" 2>/dev/null || dir="${TMPDIR:-/tmp}"
     out="$dir/macimg.py"
-    if ! grep -q 'macimg version: 4' "$out" 2>/dev/null; then
+    if ! grep -q 'macimg version: 5' "$out" 2>/dev/null; then
         cat > "$out" <<'MACIMG_PY_EOF'
-# macimg version: 4
+# macimg version: 5
 """macimg — helper for Apple's macOS installer media, used by bootablez.
 
 Four jobs, all pure stdlib (no dmg2img, no 7-Zip needed):
@@ -358,6 +358,17 @@ APPLE_HFS_PLUS = APPLE_HFS_GUID
 APPLE_EFI_GUID = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
 
 
+def find_name(path, name, limit=None):
+    """First offset of an HFS+ CATALOG NAME, or -1.
+
+    Catalog keys are UTF-16BE, so searching the ASCII bytes finds the name
+    only when it happens to appear inside some file's CONTENTS — which is
+    how a package wrapper got reported as a full installer. Search the
+    encoding the catalog actually uses.
+    """
+    return find_bytes(path, name.encode('utf-16-be'), limit)
+
+
 def probe(path):
     size = os.path.getsize(path)
     kind = 'raw'
@@ -380,11 +391,27 @@ def probe(path):
             first, last, _g, name = apple[0]
             detail = (f'macOS volume at LBA {first}..{last} '
                        f'({(last - first + 1) * 512 / 1e9:.2f} GB)')
-            for pat, label in ((b'Install macOS', 'installer app'),
-                               (b'boot.efi', 'boot.efi'),
-                               (b'com.apple.recovery.boot', 'recovery folder')):
-                if find_bytes(path, pat) >= 0:
-                    detail += f', has {label}'
+            # What is IN the volume, read from the HFS+ catalog (UTF-16BE).
+            # Searching the ASCII bytes instead reported a package wrapper as
+            # a full installer: InstallOS.dmg holds a folder called
+            # "Install macOS" and a Bom listing "Install macOS Sierra.app" in
+            # plain ASCII, so the byte search printed "has installer app" for
+            # a .pkg that can never boot. Say what is really there, including
+            # the absence of the payload, which is what makes an installer
+            # come up as "damaged" on the Mac.
+            has_app = find_name(path, '.app') >= 0
+            has_payload = find_name(path, 'InstallESD.dmg') >= 0
+            has_pkg = find_name(path, 'InstallOS.pkg') >= 0
+            if has_app and has_payload:
+                detail += ', installer app WITH its payload (InstallESD.dmg)'
+            elif has_app:
+                detail += ', installer app but NO payload (SharedSupport empty)'
+            elif has_pkg:
+                detail += ', package wrapper only — NOT a bootable installer'
+            else:
+                detail += ', no installer app found'
+            if find_name(path, 'boot.efi') >= 0:
+                detail += ', has boot.efi'
             # will it BOOT a Mac? two ways: an EFI system partition carrying
             # a loader, or the HFS+ volume carrying the startup file
             # (/System/Library/CoreServices/boot.efi). Apple's own installer
@@ -395,7 +422,8 @@ def probe(path):
                 if guid == APPLE_EFI_GUID:
                     if find_bytes(path, b'.efi', limit=(p1 + 1) * 512) >= 0:
                         bootable = 1
-            if not bootable and find_bytes(path, b'boot.efi') >= 0:
+            # on the HFS+ side the name lives in the catalog, UTF-16BE
+            if not bootable and find_name(path, 'boot.efi') >= 0:
                 bootable = 1
             print(f'boot={bootable}')
     print(f'kind={kind}')
@@ -605,6 +633,22 @@ macos_list() {
     done < <(macos_versions_best)
 }
 
+# macos_volname <version> → the volume name Apple's createinstallmedia leaves
+# behind. Naming the built volume after the recovery image ("OS X Base System")
+# gave a stick that booted as "OS X Base System" in the Startup Manager, while
+# Apple's own media is called "Install macOS High Sierra" — which is also the
+# name the verification step looks for under /Volumes.
+macos_volname() {
+    case "$1" in
+        10.13) printf '%s' "Install macOS High Sierra" ;;
+        10.12) printf '%s' "Install macOS Sierra" ;;
+        10.11) printf '%s' "Install OS X El Capitan" ;;
+        10.14) printf '%s' "Install macOS Mojave" ;;
+        10.15) printf '%s' "Install macOS Catalina" ;;
+        *)     printf '%s' "Install macOS" ;;
+    esac
+}
+
 # macos_download <version> → fetch the media into the cache; echoes the dir
 macos_download() {
     local want="$1" row id info_url base_url esd_url dir tmp ver
@@ -638,7 +682,26 @@ macos_download() {
     # messages go to stderr: stdout of this function IS the returned path
     info "macOS $want → $out" >&2
 
-    local base="$found_base"
+    # Ask before the multi-gigabyte fetch — but only when something is
+    # actually missing; a complete cache should not nag.
+    local need=0 fname
+    for fname in BaseSystem.dmg BaseSystem.chunklist InstallInfo.plist AppleDiagnostics.dmg InstallESD.dmg; do
+        [[ -s "$out/$fname" ]] || need=1
+    done
+    if (( need )) && declare -F confirm_heavy >/dev/null 2>&1; then
+        local esd_len
+        esd_len=$(curl -sI --max-time 20 "$found_esd" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2; exit}')
+        confirm_heavy "download macOS $found_full from Apple's catalog (build $found_id)" \
+            "payload $(humansize "${esd_len:-0}") → $out" || return 1
+    fi
+
+    # macos_products hands over the FULL BaseSystem.dmg URL, not the folder
+    # it lives in. Appending the filename to it asked Apple for
+    # ".../BaseSystem.dmg/BaseSystem.dmg" and got a 404, so every download
+    # died on its very first file — --macos-build could never work. Take the
+    # last path segment off: what is left is the directory all of these ship
+    # in (the payload below already arrives as a full URL and is untouched).
+    local base="${found_base%/*}"
     local name
     for name in BaseSystem.dmg BaseSystem.chunklist InstallInfo.plist AppleDiagnostics.dmg; do
         if [[ -s "$out/$name" ]]; then
@@ -675,8 +738,14 @@ macos_download() {
 #
 # It is built as a FILE, not straight onto the stick, so that the normal
 # write path (rails, progress, verify) still applies to it.
+#
+# macos_build <media-dir> <out.img> [version]
 macos_build() {
     local src="$1" out="$2"
+    # third argument is the version (10.13 …); fall back to the media dir's
+    # own name, which macos_download creates as .../macos/<version>
+    local volname
+    volname=$(macos_volname "${3:-$(basename -- "$src")}")
     macos_have_python || { warn "macos: needs python3"; return 1; }
     # mkfs.hfsplus comes from hfsprogs — it is small, and asking the user to
     # leave the flow to install it by hand is how this path used to die.
@@ -705,6 +774,17 @@ macos_build() {
         return 1
     }
     command -v sfdisk >/dev/null 2>&1 || { warn "macos: needs sfdisk (util-linux)"; return 1; }
+
+    # Ask before the heavy part: this reads and writes several GB and takes
+    # minutes. The erase box comes later, because it needs an image to exist.
+    if declare -F confirm_heavy >/dev/null 2>&1; then
+        local est=0 f2
+        for f2 in "$src/InstallESD.dmg" "$src/BaseSystem.dmg" "$src/AppleDiagnostics.dmg"; do
+            [[ -f "$f2" ]] && est=$(( est + $(stat -c %s -- "$f2" 2>/dev/null || echo 0) ))
+        done
+        confirm_heavy "assemble a bootable macOS image (recovery system + payload in one HFS+ volume)" \
+            "payload $(humansize "$est") · the assembled image is bigger · output: $out" || return 1
+    fi
 
     # 1. the recovery system, unwrapped from the .dmg. What comes out is a
     #    GPT DISK image (Apple ships a whole disk, not a bare volume), so the
@@ -747,7 +827,14 @@ macos_build() {
     fi
     rm -f "$vol"
     truncate -s "$vol_bytes" "$vol"
-    mkfs.hfsplus -v "OS X Base System" "$vol" || { warn "macos: mkfs.hfsplus failed"; return 1; }
+    # -J is what makes this "Mac OS Extended (Journaled)" rather than plain
+    # "Mac OS Extended" — without it the volume is unjournaled, which is not
+    # what an installer stick is supposed to be. hfsprogs' option string is
+    # "G:J:D:M:N:PU:hswb:c:i:n:v:", so J takes a REQUIRED argument: a bare
+    # -J would swallow the next flag instead. The size is given attached and
+    # in the documented "64M" form (the man page's own example).
+    mkfs.hfsplus -v "$volname" -J64M "$vol" \
+        || { warn "macos: mkfs.hfsplus failed (volume name: $volname, -J64M)"; return 1; }
 
     # 3. copy the recovery system in, then drop the payload where the
     #    installer looks for it
@@ -763,6 +850,31 @@ macos_build() {
         sudo_run rm -rf "$mnt_base" "$mnt_out"
         warn "macos: $1"
         return 1
+    }
+    # _macos_build_why <mountpoint> <cp-log> — say WHY nothing landed, not
+    # just THAT nothing landed. Captured while the volume is still mounted:
+    # _macos_build_abort above unmounts and deletes both mount points, so
+    # anything gathered after it would be gone.
+    _macos_build_why() {
+        local m="$1" log="$2" opts free top
+        if [[ -s "$log" ]]; then
+            printf '  %scp said:%s\n' "${C_DIM}" "${C_RESET}"
+            tail -6 "$log" | sed 's/^/    /'
+        fi
+        # a read-only mount is the failure that looks most like a bad copy:
+        # cp simply cannot write, and its error used to go to /dev/null
+        opts=$(awk -v d="$m" '$2==d {print $4}' /proc/mounts 2>/dev/null | head -1)
+        printf '  %smounted as:%s %s\n' "${C_DIM}" "${C_RESET}" "${opts:-not in /proc/mounts}"
+        # read-only is the failure that most looks like a bad copy: cp
+        # cannot write a single byte and its error used to be discarded
+        if [[ ",${opts:-}," == *,ro,* ]]; then
+            printf '  %s%sMOUNTED READ-ONLY — cp could not write anything%s\n' "${C_RED}" "" "${C_RESET}"
+            printf '  %sthe kernel reason is in the log: %ssudo dmesg | tail -5\n' "${C_DIM}" "${C_RESET}"
+        fi
+        free=$(df -h "$m" 2>/dev/null | awk 'NR==2{print $4" free of "$2}')
+        printf '  %sspace on it:%s %s\n' "${C_DIM}" "${C_RESET}" "${free:-unknown}"
+        top=$(sudo_run ls -A "$m" 2>/dev/null | head -12 | tr '\n' ' ')
+        printf '  %stop level:%s %s\n' "${C_DIM}" "${C_RESET}" "${top:-EMPTY}"
     }
     # A previous failed attempt leaves the image attached to a loop device,
     # and mount refuses to overlap one ("overlapping loop device exists").
@@ -792,16 +904,67 @@ macos_build() {
         warn "  the kernel's reason is in the log: sudo dmesg | tail -5"
         return 1
     fi
-    sudo_run mount -t hfsplus "$vol" "$mnt_out" || {
+    # Linux's hfsplus driver will not WRITE through a journal it does not
+    # implement:
+    #   "write access to a journaled filesystem is not supported, use the
+    #    force option at your own risk, mounting read-only."
+    # So the journaled volume we just asked for ("Mac OS Extended
+    # (Journaled)") mounted ro, cp could not write a single byte, and the
+    # build died with "no boot.efi". Read the header's own JOURNALED bit
+    # (bit 13 — include/linux/hfs_common.h) and pass force only then: the
+    # kernel then writes the metadata directly instead of through a journal
+    # it has no code for, and macOS still sees a clean journaled volume.
+    local vol_attr=""
+    vol_attr=$(python3 - "$vol" <<'PY' 2>/dev/null
+import struct, sys
+try:
+    with open(sys.argv[1], 'rb') as f:
+        f.seek(1024); h = f.read(8)
+    print(struct.unpack('>I', h[4:8])[0])
+except Exception:
+    print('')
+PY
+)
+    local -a out_opts=()
+    if [[ "$vol_attr" =~ ^[0-9]+$ ]] && (( vol_attr & (1 << 13) )); then
+        info "macos: journaled volume — mounting it with force (Linux hfsplus cannot write through a journal)"
+        out_opts=(-o force)
+    fi
+    sudo_run mount -t hfsplus "${out_opts[@]}" "$vol" "$mnt_out" || {
         sudo_run umount "$mnt_base"; warn "macos: could not mount the HFS+ volume"; return 1; }
-    sudo_run cp -rT --no-preserve=xattr,ownership "$mnt_base/." "$mnt_out/" 2>/dev/null || true
-
-    # did the recovery system actually land? cp's "|| true" above would
-    # otherwise turn a failed copy into a successful-looking build
-    if ! sudo_run find "$mnt_out" -iname boot.efi -print -quit 2>/dev/null | grep -q .; then
-        _macos_build_abort "the recovery system did not land in the volume (no boot.efi) — the stick would not boot"
+    # Which side is broken? A source mount that comes up EMPTY looks exactly
+    # like a failed copy, and the old code could not tell them apart — it
+    # threw cp's errors at /dev/null and then reported "no boot.efi" either
+    # way. Ask the source first, keep cp's output, retry once with tar, and
+    # print the reason when nothing landed.
+    if ! sudo_run find "$mnt_base" -iname boot.efi -print -quit 2>/dev/null | grep -q .; then
+        local src_top
+        src_top=$(sudo_run ls -A "$mnt_base" 2>/dev/null | head -12 | tr '\n' ' ')
+        _macos_build_abort "the recovery volume mounted but holds no boot.efi — nothing to copy"
+        printf "  ${C_DIM}it actually contains: %s${C_RESET}\n" "${src_top:-EMPTY}"
         return 1
     fi
+
+    local cplog
+    cplog=$(mktemp "${TMPDIR:-/tmp}/bootablez-cp.XXXXXX") || cplog="/dev/null"
+    sudo_run cp -rT --no-preserve=xattr,ownership "$mnt_base/." "$mnt_out/" 2>"$cplog" || true
+
+    if ! sudo_run find "$mnt_out" -iname boot.efi -print -quit 2>/dev/null | grep -q .; then
+        # cp gives up partway through some HFS+ trees; a tar pipeline moves
+        # the same bytes without cp's per-file decisions. A rebuild costs
+        # minutes, so try once more before calling it failed.
+        info "macos: cp left the volume incomplete — retrying the copy with tar"
+        sudo_run tar -C "$mnt_base" -cf - . 2>>"$cplog" | sudo_run tar -C "$mnt_out" -xf - 2>>"$cplog" || true
+    fi
+
+    if ! sudo_run find "$mnt_out" -iname boot.efi -print -quit 2>/dev/null | grep -q .; then
+        local why
+        why=$(_macos_build_why "$mnt_out" "$cplog")
+        _macos_build_abort "the recovery system did not land in the volume (no boot.efi) — the stick would not boot"
+        [[ -n "$why" ]] && printf '%s\n' "$why"
+        return 1
+    fi
+    rm -f "$cplog" 2>/dev/null
 
     # 10.13 calls it "Install macOS High Sierra.app", older releases
     # "Install OS X ….app" — match both, or the payload has nowhere to go
@@ -897,6 +1060,165 @@ PY
 
 # macos_brief → the short version, shown on a bare `bootablez` run so the
 # macOS route is discoverable without knowing any flags
+# macos_verify_stick <device> — read the stick back and check the things a
+# Mac actually looks for when it starts up.
+#
+# A byte-identical copy of a BAD image is still a bad stick, and an Apple
+# HFS+ partition on its own proves nothing: the stick that came back
+# "damaged" from the Mac had a perfectly healthy HFS+ volume in it. So this
+# checks the structure (GUID map, journaled HFS+), the name the volume will
+# show as in the Startup Manager, and the real files — installer app, its
+# payload, and the boot loader. Returns non-zero when a required check fails.
+#
+# Needs root (it mounts read-only); the caller runs ensure_sudo first.
+macos_verify_stick() {
+    local dev="$1"
+    [[ -b "$dev" ]] || return 0
+
+    local part="" line name fs pt label=""
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        [[ "$(field "$line" TYPE)" == "part" ]] || continue
+        fs=$(field "$line" FSTYPE); pt=$(field "$line" PARTTYPENAME)
+        if [[ "$fs" == "hfsplus" || "$pt" == *Apple* || "$pt" == *HFS* ]]; then
+            name=$(field "$line" NAME); label=$(field "$line" LABEL)
+            part="/dev/$name"
+            break
+        fi
+    done < <(lsblk -nP -o NAME,FSTYPE,LABEL,TYPE,PARTTYPENAME "$dev" 2>/dev/null)
+
+    # not a macOS stick — nothing here to say, and no reason to mount it
+    [[ -n "$part" ]] || return 0
+
+    section "VERIFY · macOS INSTALLER CONTENTS"
+    printf "  ${C_DIM}%s — read back after the write, the way the Mac will read it${C_RESET}\n" "$dev"
+    local bad=0
+
+    # 1. GUID partition map
+    local pttype
+    pttype=$(lsblk1 -dn -o PTTYPE "$dev" 2>/dev/null)
+    if [[ "$pttype" == "gpt" ]]; then
+        printf "    ${C_GREEN}✓${C_RESET} %-24s %s\n" "GUID partition map" "gpt"
+    else
+        printf "    ${C_RED}✗${C_RESET} %-24s %s — an installer stick must be GUID\n" "GUID partition map" "${pttype:-unreadable}"
+        bad=1
+    fi
+
+    # 2. Mac OS Extended (Journaled), read from the volume header itself.
+    #    HFSPLUS_VOL_JOURNALED is (1 << 13) — include/linux/hfs_common.h.
+    #    Without -J the build produced plain "Mac OS Extended", which is not
+    #    the format an installer stick is supposed to carry.
+    local vh sig attr
+    vh=$(sudo_run python3 - "$part" <<'PY' 2>/dev/null
+import struct, sys
+try:
+    with open(sys.argv[1], 'rb') as f:
+        f.seek(1024); h = f.read(8)
+    print(h[0:2].decode('latin1', 'replace'), struct.unpack('>I', h[4:8])[0])
+except Exception:
+    print('? 0')
+PY
+)
+    sig="${vh%% *}"; attr="${vh##* }"
+    [[ "$attr" =~ ^[0-9]+$ ]] || attr=0
+    if [[ "$sig" == "H+" || "$sig" == "HX" ]]; then
+        if (( attr & (1 << 13) )); then
+            printf "    ${C_GREEN}✓${C_RESET} %-24s %s\n" "filesystem" "Mac OS Extended (Journaled)"
+        else
+            printf "    ${C_RED}✗${C_RESET} %-24s Mac OS Extended, NOT journaled\n" "filesystem"
+            bad=1
+        fi
+    else
+        printf "    ${C_RED}✗${C_RESET} %-24s no HFS+ volume header (signature '%s')\n" "filesystem" "$sig"
+        bad=1
+    fi
+
+    # 3. the name the Startup Manager will show
+    label=$(lsblk1 -dn -o LABEL "$part" 2>/dev/null)
+    if [[ "$label" == Install* ]]; then
+        printf "    ${C_GREEN}✓${C_RESET} %-24s %s\n" "volume name" "$label"
+    elif [[ -n "$label" ]]; then
+        printf "    ${C_YELLOW}!${C_RESET} %-24s \"%s\" — Apple's media is named after the installer\n" "volume name" "$label"
+    else
+        printf "    ${C_YELLOW}!${C_RESET} %-24s (no label)\n" "volume name"
+    fi
+
+    # 4. the files themselves
+    local mnt app psz bootf bs
+    # the desktop auto-mounts the stick the moment it appears; release that
+    # first or the read-only mount below fails with "already mounted"
+    local mo
+    while IFS= read -r mo; do
+        [[ -n "$mo" && "$mo" != "/" ]] || continue
+        sudo_run umount "$mo" 2>/dev/null || true
+    done < <(lsblk -ln -o MOUNTPOINT "$part" 2>/dev/null)
+
+    mnt=$(mktemp -d "${TMPDIR:-/tmp}/bootablez-mverify.XXXXXX") || return 1
+    if ! sudo_run mount -t hfsplus -o ro "$part" "$mnt" 2>/dev/null; then
+        printf "    ${C_RED}✗${C_RESET} %-24s could not mount read-only — contents unchecked\n" "installer files"
+        sudo_run rmdir "$mnt" 2>/dev/null
+        bad=1
+    else
+        app=$(sudo_run find "$mnt" -maxdepth 1 -name 'Install *.app' -print -quit 2>/dev/null)
+        if [[ -n "$app" ]]; then
+            printf "    ${C_GREEN}✓${C_RESET} %-24s %s\n" "installer app" "$(basename -- "$app")"
+        else
+            printf "    ${C_RED}✗${C_RESET} %-24s no \"Install *.app\" at the volume root\n" "installer app"
+            bad=1
+        fi
+
+        psz=0
+        [[ -n "$app" ]] && psz=$(sudo_run stat -c %s -- "$app/Contents/SharedSupport/InstallESD.dmg" 2>/dev/null || echo 0)
+        [[ "$psz" =~ ^[0-9]+$ ]] || psz=0
+        if (( psz >= 4000000000 )); then
+            printf "    ${C_GREEN}✓${C_RESET} %-24s %s (the OS payload)\n" "payload" "$(humansize "$psz")"
+        elif (( psz > 0 )); then
+            printf "    ${C_RED}✗${C_RESET} %-24s only %s — a short payload is what comes up as \"damaged\"\n" "payload" "$(humansize "$psz")"
+            bad=1
+        else
+            printf "    ${C_RED}✗${C_RESET} %-24s missing — the installer has nothing to install\n" "installer app payload"
+            bad=1
+        fi
+
+        bs=0
+        [[ -n "$app" ]] && bs=$(sudo_run stat -c %s -- "$app/Contents/SharedSupport/BaseSystem.dmg" 2>/dev/null || echo 0)
+        [[ "$bs" =~ ^[0-9]+$ ]] || bs=0
+        if (( bs > 0 )); then
+            printf "    ${C_GREEN}✓${C_RESET} %-24s %s\n" "recovery image" "$(humansize "$bs")"
+        else
+            printf "    ${C_YELLOW}!${C_RESET} %-24s BaseSystem.dmg not in SharedSupport (network install only)\n" "recovery image"
+        fi
+
+        bootf="$mnt/System/Library/CoreServices/boot.efi"
+        if sudo_run test -s "$bootf" 2>/dev/null; then
+            printf "    ${C_GREEN}✓${C_RESET} %-24s System/Library/CoreServices/boot.efi\n" "boot loader"
+        else
+            printf "    ${C_RED}✗${C_RESET} %-24s boot.efi missing — nothing to start from\n" "boot loader"
+            bad=1
+        fi
+
+        sudo_run umount "$mnt" 2>/dev/null
+        sudo_run rmdir "$mnt" 2>/dev/null
+    fi
+
+    printf "\n"
+    if (( bad )); then
+        printf "  ${C_RED}${C_BOLD}NOT A USABLE INSTALLER YET${C_RESET} — the checks above say what is missing\n"
+        return 1
+    fi
+    ok "everything a Mac looks for is on $dev"
+
+    # the last step of the checklist: prove it to yourself BEFORE the reboot
+    printf "\n  ${C_BOLD}BEFORE YOU HOLD OPTION${C_RESET}\n"
+    printf "    ${C_DIM}· the volume is named ${C_BOLD}%s${C_RESET}${C_DIM} — on the Mac it shows as /Volumes/%s${C_RESET}\n" "$label" "$label"
+    printf "    ${C_DIM}· prove the installer is there before you reboot:${C_RESET}\n"
+    printf "      ${C_DIM}ls \"/Volumes/%s/%s.app/Contents/SharedSupport\"${C_RESET}\n" "$label" "$label"
+    printf "    ${C_DIM}· then hold ${C_BOLD}Option (⌥)${C_RESET}${C_DIM} while powering on and pick that volume${C_RESET}\n"
+    printf "    ${C_DIM}· if macOS still says the installer is damaged, re-run this check and${C_RESET}\n"
+    printf "      ${C_DIM}rebuild with: ${C_BOLD}./bootablez --macos-build 10.13 --device %s${C_RESET}\n" "$dev"
+    return 0
+}
+
 macos_brief() {
     section "MACOS INSTALLER MEDIA"
     printf "  ${C_DIM}Apple's installers are not ISO files. A .dmg is a UDIF${C_RESET}\n"

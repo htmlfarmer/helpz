@@ -147,6 +147,7 @@ USB_SEEN=0
 MACOS_LIST=0
 MACOS_DOWNLOAD=0
 MACOS_BUILD=0
+VERIFY_MACOS=0
 MACOS_VER=""
 # the distribution to fetch an installer ISO for, and the flag that lists them
 DISTRO=""
@@ -192,6 +193,7 @@ while [[ $i -lt $# ]]; do
     --macos-build=*) MACOS_BUILD=1; MACOS_VER="${arg#--macos-build=}" ;;
     --macos-build) i=$((i+1)); MACOS_BUILD=1; MACOS_VER="${ARGS[$i]:-}" ;;
     --macos)      MACOS_LIST=1 ;;
+    --verify-macos) VERIFY_MACOS=1 ;;
     --distro=*)   DISTRO="${arg#--distro=}" ;;
     --distro)     i=$((i+1)); DISTRO="${ARGS[$i]:-}" ;;
     --distro-list) DISTRO_LIST=1 ;;
@@ -240,6 +242,8 @@ USAGE
   ./bootablez --macos-list               What macOS installers Apple's catalog offers
   ./bootablez --macos-download 10.13     Fetch that macOS version's installer media
   ./bootablez --macos-build 10.13        Assemble a bootable offline macOS image
+  ./bootablez --verify-macos --device /dev/sdX
+                                         Is there really an installer on this stick?
   ./bootablez --distro ubuntu            Fetch a distro's installer ISO and write it
   ./bootablez --distro-list              Which distro images are on offer
   ./bootablez --windows-boots Windows.iso --device /dev/sdX
@@ -305,6 +309,10 @@ OPTIONS
                     Download that macOS version's installer media
   --macos-build=VER Assemble a bootable macOS image (recovery + payload) and
                     write it like any other image
+  --verify-macos --device=DEV
+                    Mount the stick read-only and check that the installer
+                    app, its payload and boot.efi are actually on it — the
+                    answer to "will this come up as damaged?"
   --distro=NAME    Fetch that distribution's installer ISO (verified against
                     the distribution's published checksum) and write it
   --distro-list    List the installer images the supported distributions offer
@@ -657,7 +665,14 @@ usb_status() {
         ST_VERDICT="BOOTABLE — installer image present, with an EFI system partition"
     elif (( has_macos )); then
         ST_MACOS=1
-        ST_VERDICT="BOOTABLE — macOS installer (Apple HFS+ volume with the recovery system)"
+        # An Apple HFS+ partition proves an image LANDED, not that an
+        # installer is in it. The stick that came back "damaged" from the Mac
+        # passed this very line — a healthy HFS+ volume and no usable payload
+        # in it. So state what is known and name the command that checks the
+        # rest, instead of printing a tick nobody earned.
+        ST_LEVEL="warn"
+        ST_VERDICT="macOS installer volume present — contents NOT verified"
+        ST_NOTES+=("check the installer app, its payload and boot.efi with: ./bootablez --verify-macos --device $dev")
     elif (( has_iso )); then
         ST_LEVEL="warn"
         ST_VERDICT="QUESTIONABLE — image present but no EFI system partition (BIOS-only boot?)"
@@ -1354,6 +1369,43 @@ confirm_target() {
     printf "\n"
 }
 
+# confirm_heavy <what> [hint] — ask before work that takes minutes and
+# gigabytes.
+#
+# Everything goes to stderr: macos_download is called inside $(…), where
+# stdout IS the return value, so a prompt printed there would be swallowed —
+# or worse, become part of the returned path.
+#
+# The erase box (confirm_target) runs AFTER this, because it needs an image
+# to exist first. Without a check here, --macos-build would pull ~5 GB from
+# Apple and assemble an ~8 GB image before anyone was ever asked anything.
+# --yes skips it exactly like the erase box; with no terminal it refuses
+# rather than guessing.
+confirm_heavy() {
+    local what="$1" hint="${2:-}"
+    if (( ${ASSUME_YES:-0} )); then
+        info "confirmation skipped (--yes) — $what" >&2
+        return 0
+    fi
+    if (( ! ${INTERACTIVE:-0} )); then
+        printf "  ${C_RED}✗${C_RESET} refusing to start without confirmation (no terminal attached)\n" >&2
+        printf "  ${C_DIM}add --yes when you are certain: ./bootablez --macos-build 10.13 --yes${C_RESET}\n" >&2
+        return 1
+    fi
+    printf "\n  ${C_BOLD}ABOUT TO DO:${C_RESET} %s\n" "$what" >&2
+    [[ -n "$hint" ]] && printf "  ${C_DIM}%s${C_RESET}\n" "$hint" >&2
+    printf "  ${C_DIM}nothing has been downloaded or written yet${C_RESET}\n" >&2
+    printf "  Type ${C_BOLD}yes${C_RESET} to continue: " >&2
+    local ans=""
+    IFS= read -r ans || ans=""
+    if [[ "$ans" != "yes" ]]; then
+        printf "\n  ${C_YELLOW}✗${C_RESET} stopped before starting — nothing was downloaded, nothing was written.\n" >&2
+        return 1
+    fi
+    printf "\n" >&2
+    return 0
+}
+
 ensure_sudo() {
     (( DRY_RUN )) && return 0
     [[ $EUID -eq 0 ]] && return 0
@@ -1924,7 +1976,24 @@ verify_write() {
         info "verification skipped — --verify checks head/middle/tail, --verify-full checks every byte"
     fi
 
+    # A byte-identical copy of a BAD image is still a bad stick. When what
+    # was written is a macOS installer, read the volume back and check the
+    # files the Mac will look for while holding Option. No-op for anything
+    # without an Apple HFS+ volume (ISOs, Linux distros, Windows sticks).
+    MACOS_CONTENT_OK=1
+    if declare -F macos_verify_stick >/dev/null 2>&1; then
+        macos_verify_stick "$TARGET" || MACOS_CONTENT_OK=0
+    fi
+
     safe_to_unplug
+
+    # SAFE TO UNPLUG means the stick can be pulled out without corrupting
+    # anything — it says nothing about whether it boots. Do not let the two
+    # be read as one verdict.
+    if (( MACOS_CONTENT_OK == 0 )); then
+        printf "  ${C_RED}${C_BOLD}the stick can be unplugged safely, but it is NOT a working installer${C_RESET}\n"
+        printf "  ${C_DIM}— see the checks above, then rebuild with --macos-build${C_RESET}\n"
+    fi
 }
 
 stats_section() {
@@ -2344,7 +2413,7 @@ do_menu_macos() {
             MACOS_MEDIA_DIR=$(macos_download "$ver") || return 0
             MACOS_IMG="$MACOS_MEDIA_DIR/macos-$ver.img"
             info "assembling the bootable image (this takes a while — the HFS+ write is slow)"
-            macos_build "$MACOS_MEDIA_DIR" "$MACOS_IMG" || {
+            macos_build "$MACOS_MEDIA_DIR" "$MACOS_IMG" "$ver" || {
                 printf "  ${C_YELLOW}!${C_RESET} could not assemble the image — see the message above\n"
                 return 0
             }
@@ -2649,7 +2718,7 @@ fi
 # this guard the menu swallowed them and emit_verdict exited before their
 # own code was ever reached (the macOS route was unreachable from a flag).
 if [[ -z "$ISO" && -z "$TARGET" ]] \
-   && (( ! MACOS_LIST && ! MACOS_DOWNLOAD && ! MACOS_BUILD )) \
+   && (( ! MACOS_LIST && ! MACOS_DOWNLOAD && ! MACOS_BUILD && ! VERIFY_MACOS )) \
    && [[ -z "$DISTRO" ]] \
    && (( ! DISTRO_LIST && ! WINDOWS_USB && ! WINDOWS_BOOTS )) \
    && (( ! HISTORY_ONLY )); then
@@ -2807,17 +2876,32 @@ fi
 # boot, because the payload inside is compressed. And the FULL offline
 # installer needs the OS payload inside the HFS+ volume, which no dd can do.
 # These flags handle both, using Apple's own catalog as the source of truth.
-if (( MACOS_LIST || MACOS_DOWNLOAD || MACOS_BUILD )); then
+if (( MACOS_LIST || MACOS_DOWNLOAD || MACOS_BUILD || VERIFY_MACOS )); then
     declare -F macos_list >/dev/null 2>&1 \
         || usage_abort "this build has no macOS support (lib/macos.sh is missing)"
 
-    if (( MACOS_BUILD )); then
+    # --verify-macos: is there actually an INSTALLER on this stick? The
+    # volume is mounted read-only and the app, its payload and boot.efi are
+    # checked — the things the Mac goes looking for while you hold Option.
+    if (( VERIFY_MACOS )); then
+        [[ -n "$TARGET" ]] || usage_abort "--verify-macos needs a device: --verify-macos --device /dev/sdX"
+        section "MACOS INSTALLER · VERIFY CONTENTS"
+        normalize_target
+        ensure_sudo
+        if macos_verify_stick "$TARGET"; then
+            add_json_field "status" "macos-installer-ok"
+        else
+            add_json_field "status" "macos-installer-bad"
+        fi
+        emit_verdict
+    elif (( MACOS_BUILD )); then
         [[ -n "$MACOS_VER" ]] || usage_abort "--macos-build needs a version: --macos-build 10.13"
         section "MACOS · $MACOS_VER"
         MACOS_MEDIA_DIR=$(macos_download "$MACOS_VER") || usage_abort "could not fetch the macOS $MACOS_VER media"
         MACOS_IMG="$MACOS_MEDIA_DIR/macos-$MACOS_VER.img"
         info "assembling a bootable macOS $MACOS_VER image (recovery system + payload in one HFS+ volume)"
-        macos_build "$MACOS_MEDIA_DIR" "$MACOS_IMG" || usage_abort "could not assemble the macOS image"
+        macos_build "$MACOS_MEDIA_DIR" "$MACOS_IMG" "$MACOS_VER" \
+            || usage_abort "could not assemble the macOS image"
         ISO="$MACOS_IMG"
         ISO_SIZE=$(stat -c %s -- "$ISO" 2>/dev/null || echo 0)
         IMAGE_KIND="macos"
