@@ -774,6 +774,11 @@ tag_rec "diskz" "Disk/filessystem diagnostic — usage, inodes, I/O stats, SMART
 # networkz — always relevant
 tag_rec "networkz" "Network diagnostic — interfaces, ports, connections, reachability"
 
+# wifiz — only when a radio is present
+if $HAS_WIFI; then
+    tag_rec "wifiz" "Wi-Fi diagnostic — adapter specs, signal, rfkill, channel congestion, connectivity"
+fi
+
 # bootz — needs systemd
 if $HAS_SYSTEMD && $HAS_JOURNAL; then
     tag_rec "bootz" "Boot diagnostic — boot errors, failed services, boot duration"
@@ -909,6 +914,9 @@ fi
 echo ""
 echo -e "  ${CYAN}${BOLD}Network Security:${NC}"
 rec "Run ${YELLOW}${BOLD}networkz${NC} — audit open ports, connections, DNS, and reachability"
+if $HAS_WIFI; then
+    rec "Run ${YELLOW}${BOLD}wifiz${NC} — Wi-Fi hardware, signal quality, neighbour congestion and connectivity"
+fi
 
 if $HAS_FIREWALL; then
     rec "Verify your firewall rules — securityz and portz cover this, but networkz gives deeper detail"

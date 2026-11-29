@@ -1,0 +1,908 @@
+#!/usr/bin/env bash
+
+# shellcheck source=.helpz_log.sh
+. "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/.helpz_log.sh"
+# ============================================================================
+# wifiz - Wi-Fi / wireless diagnostic
+# ----------------------------------------------------------------------------
+# Inspects the wireless stack end to end: the exact specs of the Wi-Fi
+# hardware (driver, firmware, chipset ids, bands, antennas, generation),
+# the current link (SSID, BSSID, signal, bitrate, security, country),
+# rfkill/radio state, neighbour congestion with a per-channel bar chart,
+# and quick connectivity checks (gateway, 1.1.1.1, DNS).
+#
+# Everything runs unprivileged. Only 'iw dev <if> scan' and a few 'iw phy'
+# details want root — when root is missing a hint is printed instead of
+# failing, and nmcli is used for the neighbour list.
+#
+# Usage:
+#   ./wifiz                 # full probe
+#   ./wifiz --no-color      # plain output
+#   ./wifiz --json          # machine-readable summary
+#   ./wifiz --scan          # force a fresh access-point scan
+#   ./wifiz --watch 5       # re-run every 5 seconds (Ctrl+C to stop)
+#
+# Requires: (nothing hard — degrades gracefully without iw/nmcli/rfkill)
+# Optional: iw, nmcli, rfkill, ethtool, lspci, lsusb, ping, ip, getent
+# ============================================================================
+
+set -o pipefail
+
+# ---------- Configuration ----------
+NO_COLOR=0
+JSON_OUT=0
+WATCH_INTERVAL=0
+FORCE_SCAN=0
+EXIT=0
+START_TS=$(date +%s)
+TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S %Z')
+SCRIPT_VERSION="1.0.0"
+HOSTNAME_SHORT=$(hostname -s 2>/dev/null || echo "host")
+WARNINGS=0
+CRITICAL=0
+JSON_FIELDS=()
+
+# ---------- Args ----------
+ARGS=("$@")
+i=0
+while [[ $i -lt $# ]]; do
+  arg="${ARGS[$i]}"
+  case "$arg" in
+    --scan)        FORCE_SCAN=1 ;;
+    --watch=*)     WATCH_INTERVAL="${arg#--watch=}"
+                   [[ "$WATCH_INTERVAL" =~ ^[0-9]+$ ]] || WATCH_INTERVAL=5 ;;
+    --watch)       _nxt="${ARGS[$((i+1))]:-}"
+                   if [[ "$_nxt" =~ ^[0-9]+$ ]]; then WATCH_INTERVAL="$_nxt"; i=$((i+1)); else WATCH_INTERVAL=5; fi ;;
+    --no-color)    NO_COLOR=1 ;;
+    --ai)          AI_VERDICT=1 ;;
+    --no-ai)       AI_VERDICT=0 ;;
+    --json)
+        JSON_OUT=1
+        # JSON mode: the human report goes to stderr, stdout carries only
+        # the JSON object. fd 4 is opened HERE — before any output — and is
+        # this tool's own real stdout. It is never inherited from a parent
+        # shell, so a tool that does not source lib/common.sh still writes
+        # its JSON to the right place.
+        exec 4>&1 1>&2
+        _JSON_FD4=1
+        ;;
+    -h|--help)
+      cat << 'HELPEOF'
+
+  ╔══════════════════════════════════════════════════════════════════╗
+  ║          wifiz — Wi-Fi Diagnostic                               ║
+  ╚══════════════════════════════════════════════════════════════════╝
+
+DESCRIPTION
+  Inspects the wireless stack: hardware specs (driver, firmware, chipset,
+  bands, generation), the current link (SSID, signal, security, country),
+  rfkill state, neighbour congestion with a channel bar chart, and quick
+  connectivity checks. Everything runs unprivileged; the root-only kernel
+  scan is offered as a hint instead of failing.
+
+USAGE
+  ./wifiz                 Full probe
+  ./wifiz --no-color      Plain output
+  ./wifiz --json          Machine-readable summary
+  ./wifiz --scan          Force a fresh access-point scan
+  ./wifiz --watch 5       Re-run every 5 seconds (Ctrl+C to stop)
+
+OPTIONS
+  --scan           Force a fresh AP scan (nmcli --rescan yes; iw scan as root)
+  --watch[=N]      Re-run every N seconds (default 5)
+  --no-color       Disable colors
+  --json           Output JSON summary
+  -h, --help       Show this help
+
+ALTERNATIVE COMMANDS
+  iw dev                        List wireless interfaces
+  iw dev <if> link              Current association (SSID, signal, bitrate)
+  iw dev <if> scan              Fresh AP scan (needs root)
+  iw phy                        Radio capabilities: bands, HT/VHT/HE/EHT
+  nmcli device wifi list        Neighbour APs with signal and channel
+  nmcli -t -f ... con show      Connection details (security, uuid)
+  rfkill list                   Soft/hard radio kill switches
+  ethtool -i <if>               Driver + firmware version
+  lspci -nn  /  lsusb           Chipset identity
+
+WARNING → INVESTIGATION COMMANDS
+  Wi-Fi card not detected       →  lspci -nn | grep -i net   /   lsusb
+  Weak signal (< -75 dBm)       →  nmcli device wifi list  ·  reposition AP
+  Frequent drops                →  journalctl -b | grep -iE 'iwl|ath|rtw'
+  Soft-blocked (rfkill)         →  rfkill list  &&  rfkill unblock wifi
+  Congested channel             →  ./wifiz --scan  ·  pick 1/6/11 on 2.4 GHz
+  Link up, no internet          →  ping <gateway>  ·  ./dnsz
+
+HELPEOF
+      exit 0 ;;
+    *) echo "wifiz: unknown option $arg (try --help)" >&2; exit 64 ;;
+  esac
+  i=$((i+1))
+done
+
+# ---------- libs ----------
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh" 2>/dev/null || true
+if [[ -f "$SCRIPT_DIR/lib/run_comparison.sh" ]]; then source "$SCRIPT_DIR/lib/run_comparison.sh"; fi
+if [[ "${JSON_OUT:-0}" -eq 0 && "${WATCH_INTERVAL:-0}" -eq 0 ]] && declare -f run_comparison_init >/dev/null 2>&1; then
+    run_comparison_init "wifiz" 2>/dev/null || true
+fi
+
+# ---------- AI hook (opt-in via --ai) ----------
+if [[ "${AI_VERDICT:-}" == "1" ]]; then
+    # shellcheck source=lib/ai.sh
+    source "$SCRIPT_DIR/lib/ai.sh" 2>/dev/null || true
+fi
+
+# ---------- Banner ----------
+if [[ ${JSON_OUT:-0} -eq 0 ]]; then
+    printf "${C_BOLD}${C_MAGENTA}"
+    cat << 'BANNER'
+   ╔═══════════════════════════════════════════════════════════════╗
+   ║  WIFI.SH — Wi-Fi / Wireless Diagnostic                        ║
+   ║  Hardware · Link · RF · Neighbours · Connectivity             ║
+   ╚═══════════════════════════════════════════════════════════════╝
+BANNER
+    printf "${C_RESET}\n"
+    printf "${C_DIM}  v${SCRIPT_VERSION} — %s on %s${C_RESET}\n\n" \
+        "$TIMESTAMP" "$HOSTNAME_SHORT"
+fi
+
+# ---------- helpers ----------
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# run_to <secs> <cmd...> — bounded runtime; falls back to a plain run when
+# coreutils 'timeout' is missing (it never blocks on input either way).
+run_to() {
+    local s="$1"; shift
+    if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else "$@"; fi
+}
+
+# bitcount 0x3 → 2 (antenna element counts come as hex masks)
+bitcount() {
+    [[ -z "${1:-}" ]] && { printf '0'; return; }
+    local n c=0
+    n=$(( $1 )) 2>/dev/null || { printf '0'; return; }
+    while (( n > 0 )); do c=$(( c + (n & 1) )); n=$(( n >> 1 )); done
+    printf '%d' "$c"
+}
+
+# chan_from_freq <MHz> → "chan|band" (band = 2.4 / 5 / 6)
+chan_from_freq() {
+    local f="${1%%.*}"
+    [[ "$f" =~ ^[0-9]+$ ]] || { printf '|'; return; }
+    if (( f >= 2400 && f < 2500 )); then printf '%d|2.4 GHz' "$(( (f - 2407) / 5 ))"
+    elif (( f >= 4900 && f < 5925 )); then printf '%d|5 GHz' "$(( (f - 5000) / 5 ))"
+    elif (( f >= 5925 && f < 7125 )); then printf '%d|6 GHz' "$(( (f - 5950) / 5 ))"
+    else printf '|'; fi
+}
+
+# nm_split <nmcli -t line> → fills NM_F[], honouring nmcli's backslash escapes
+nm_split() {
+    local s="$1" out="" c
+    NM_F=()
+    local n="${#s}" idx=0
+    while (( idx < n )); do
+        c="${s:idx:1}"
+        if [[ "$c" == '\' ]]; then
+            out+="${s:idx+1:1}"
+            idx=$((idx + 2))
+            continue
+        fi
+        if [[ "$c" == ':' ]]; then
+            NM_F+=("$out"); out=""; idx=$((idx + 1)); continue
+        fi
+        out+="$c"
+        idx=$((idx + 1))
+    done
+    NM_F+=("$out")
+}
+
+# ============================================================================
+# SECTION 1: WIFI HARDWARE / DEVICE SPECS
+# ============================================================================
+section "1 · WIFI HARDWARE / DEVICE SPECS"
+
+WIFI_IFS=()
+for _d in /sys/class/net/*; do
+    [[ -e "$_d/phy80211" || -d "$_d/wireless" ]] && WIFI_IFS+=("${_d##*/}")
+done
+if (( ${#WIFI_IFS[@]} == 0 )) && have iw; then
+    while IFS= read -r _x; do WIFI_IFS+=("$_x"); done < <(iw dev 2>/dev/null | awk '/Interface /{print $2}')
+fi
+if (( ${#WIFI_IFS[@]} == 0 )) && have nmcli; then
+    while IFS= read -r _x; do WIFI_IFS+=("$_x"); done < <(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi"{print $1}')
+fi
+
+add_json_field wifi_interfaces ${#WIFI_IFS[@]} 1
+
+IF=""
+if (( ${#WIFI_IFS[@]} > 0 )); then
+    IF="${WIFI_IFS[0]}"
+    if have iw; then
+        for _c in "${WIFI_IFS[@]}"; do
+            if iw dev "$_c" link 2>/dev/null | grep -q '^Connected to'; then IF="$_c"; break; fi
+        done
+    fi
+    info "wireless interfaces: ${C_BOLD}${WIFI_IFS[*]}${C_RESET}"
+    info "primary: ${C_BOLD}${IF}${C_RESET} (used for link / neighbours / connectivity)"
+else
+    crit "no wireless interfaces detected — is a Wi-Fi card or dongle present?"
+fi
+add_json_field primary_interface "${IF:-}"
+
+declare -A CH_COUNT=() CH_STRONG=() CH_BAND=()
+NEIGH_TOTAL=0
+GEN="unknown"
+BANDS_STR=""
+SCAN_SRC="none"
+
+for IFACE in "${WIFI_IFS[@]}"; do
+    subsec "interface ${IFACE}"
+    is_primary=0
+    [[ "$IFACE" == "$IF" ]] && is_primary=1
+
+    MAC=$(cat "/sys/class/net/${IFACE}/address" 2>/dev/null)
+    PHY=$(cat "/sys/class/net/${IFACE}/phy80211/name" 2>/dev/null)
+    if [[ -z "$PHY" && -e "/sys/class/net/${IFACE}/phy80211" ]]; then
+        PHY=$(basename "$(readlink -f "/sys/class/net/${IFACE}/phy80211" 2>/dev/null)")
+    fi
+    emit "  ${C_DIM}mac${C_RESET}    %s   ${C_DIM}phy${C_RESET}   %s\n" "${MAC:-?}" "${PHY:-?}"
+
+    # --- driver + firmware -------------------------------------------------
+    DRV=""; DRV_VER=""; FW=""
+    if have ethtool; then
+        _ei=$(ethtool -i "$IFACE" 2>/dev/null)
+        DRV=$(awk -F': ' '/^driver:/{print $2}' <<< "$_ei")
+        DRV_VER=$(awk -F': ' '/^version:/{print $2}' <<< "$_ei")
+        FW=$(awk -F': ' '/^firmware-version:/{print $2}' <<< "$_ei")
+    fi
+    if [[ -z "$DRV" && -e "/sys/class/net/${IFACE}/device/driver" ]]; then
+        DRV=$(basename "$(readlink -f "/sys/class/net/${IFACE}/device/driver" 2>/dev/null)")
+    fi
+    if [[ -n "$DRV" ]]; then
+        emit "  ${C_DIM}driver${C_RESET} %s%s\n" "$DRV" "${DRV_VER:+ v$DRV_VER}"
+        if [[ -n "$FW" ]]; then
+            emit "  ${C_DIM}firmware${C_RESET} %s\n" "$FW"
+        else
+            info "firmware version not exposed (ethtool -i has no firmware-version field)"
+        fi
+    else
+        warnf "DeviceIssue" "no kernel driver bound to ${IFACE} — the radio cannot work" "sudo dmesg | tail -30; ./driverz --net"
+    fi
+
+    # --- chipset identity (USB stick vs PCI card) ---------------------------
+    BUS=""; VID=""; PID=""; PROD=""; BDF=""
+    _dev=$(readlink -f "/sys/class/net/${IFACE}/device" 2>/dev/null)
+    if [[ -n "$_dev" ]]; then
+        _dd="$_dev"; _up=0
+        while [[ "$_dd" != "/" && $_up -lt 10 ]]; do
+            if [[ -r "$_dd/idVendor" && -r "$_dd/idProduct" ]]; then
+                BUS="usb"
+                VID=$(cat "$_dd/idVendor" 2>/dev/null)
+                PID=$(cat "$_dd/idProduct" 2>/dev/null)
+                PROD=$(cat "$_dd/product" 2>/dev/null)
+                break
+            fi
+            _dd=$(dirname "$_dd"); _up=$((_up + 1))
+        done
+        if [[ -z "$BUS" && "$_dev" == */usb* ]]; then BUS="usb"; fi
+        if [[ -z "$BUS" ]]; then
+            _b=$(basename "$_dev")
+            if [[ "$_b" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9]+$ ]]; then
+                BUS="pci"; BDF="$_b"
+            fi
+        fi
+    fi
+    CHIP_JSON=""
+    if [[ "$BUS" == "usb" ]]; then
+        _ls=""
+        if [[ -n "$VID" && -n "$PID" ]] && have lsusb; then
+            _ls=$(lsusb -d "${VID}:${PID}" 2>/dev/null | sed 's/^.*ID //')
+        fi
+        CHIP_JSON="USB ${VID:-????}:${PID:-????}"
+        emit "  ${C_DIM}chipset${C_RESET} USB ${C_BOLD}${VID:-????}:${PID:-????}${C_RESET} %s\n" "${PROD:-unknown}"
+        [[ -n "$_ls" ]] && emit "  ${C_DIM}lsusb${C_RESET}  %s\n" "$_ls"
+    elif [[ "$BUS" == "pci" ]]; then
+        _lp=""
+        have lspci && _lp=$(lspci -nn -s "$BDF" 2>/dev/null)
+        if [[ -n "$_lp" ]]; then
+            CHIP_JSON="PCI $_lp"
+            emit "  ${C_DIM}chipset${C_RESET} %s\n" "$_lp"
+            _ids=$(grep -oE '\[[0-9a-f]{4}:[0-9a-f]{4}\]' <<< "$_lp" | tail -1)
+            _ids="${_ids#\[}"; _ids="${_ids%\]}"
+            [[ -n "$_ids" ]] && emit "  ${C_DIM}pci id${C_RESET}  %s ${C_DIM}(%s)${C_RESET}\n" "$_ids" "$BDF"
+        else
+            CHIP_JSON="PCI $BDF"
+            emit "  ${C_DIM}chipset${C_RESET} PCI %s\n" "$BDF"
+        fi
+    else
+        info "chipset identity: bus unknown (no USB ids, no PCI BDF in sysfs)"
+    fi
+
+    # --- bands, channels, capabilities, antennas ---------------------------
+    PHYINFO=""
+    if have iw && [[ -n "$PHY" ]]; then
+        PHYINFO=$(run_to 10 iw phy "$PHY" info 2>/dev/null)
+    fi
+    if [[ -z "$PHYINFO" ]]; then
+        info "iw phy not readable — band/channel details unavailable (iw missing, or root needed)"
+    else
+        BAND_ROWS=$(awk '
+            function flush() {
+                if (band == "") return
+                ghz = (firstfreq < 3000 ? "2.4" : (firstfreq < 5925 ? "5" : "6"))
+                printf "%s|%s|%d|%g|%d|%d|%d|%d|%d\n", band, ghz, nfreq, maxdbm, ht, vht, he, eht, maxrate
+            }
+            /^[[:space:]]*Band [0-9]+:/ {
+                flush()
+                band = $2; sub(/:/, "", band)
+                nfreq = 0; maxdbm = 0; ht = 0; vht = 0; he = 0; eht = 0
+                maxrate = 0; firstfreq = 0; infreq = 0
+                next
+            }
+            band == "" { next }
+            /^\tSupported commands:/ { flush(); band = ""; next }
+            /^\t\tFrequencies:/ { infreq = 1; next }
+            infreq && /^\t\t\t\* / && /MHz/ {
+                nfreq++
+                if (firstfreq == 0) { split($2, a, "."); firstfreq = a[1] + 0 }
+                if (match($0, /\([0-9.]+ dBm\)/)) {
+                    s = substr($0, RSTART + 1, RLENGTH - 1)
+                    sub(/ dBm\)/, "", s)
+                    if (s + 0 > maxdbm) maxdbm = s + 0
+                }
+                next
+            }
+            infreq { infreq = 0 }
+            /HT20\/HT40|HT Max RX data rate|HT TX\/RX MCS/ { ht = 1 }
+            /VHT Capabilities|VHT TX highest supported/ { vht = 1 }
+            /HE Capabilities|HE MAC Capabilities|HE PHY Capabilities/ { he = 1 }
+            /EHT Capabilities/ { eht = 1 }
+            /VHT TX highest supported:/ {
+                v = $0; sub(/.*supported: /, "", v); sub(/ .*/, "", v)
+                if (v + 0 > maxrate) maxrate = v + 0
+            }
+            /HT Max RX data rate:/ {
+                v = $0; sub(/.*rate: /, "", v); sub(/ .*/, "", v)
+                if (v + 0 > maxrate) maxrate = v + 0
+            }
+            END { flush() }
+        ' <<< "$PHYINFO")
+
+        HAS_HT=0; HAS_VHT=0; HAS_HE=0; HAS_EHT=0
+        while IFS='|' read -r _bn _ghz _nf _db _ht _vht _he _eht _mr; do
+            [[ -z "$_bn" ]] && continue
+            (( _ht ))  && HAS_HT=1
+            (( _vht )) && HAS_VHT=1
+            (( _he ))  && HAS_HE=1
+            (( _eht )) && HAS_EHT=1
+            BANDS_STR="${BANDS_STR:+$BANDS_STR }${_ghz} GHz"
+            _caps=""
+            (( _ht ))  && _caps+="HT "
+            (( _vht )) && _caps+="VHT "
+            (( _he ))  && _caps+="HE "
+            (( _eht )) && _caps+="EHT "
+            [[ -z "$_caps" ]] && _caps="DSSS/CCK (legacy) "
+            emit "  ${C_DIM}band${C_RESET}    %s GHz · %s channels · max TX %g dBm · %s· max %s Mbps\n" \
+                "$_ghz" "$_nf" "$_db" "$_caps" "$_mr"
+        done <<< "$BAND_ROWS"
+
+        if (( HAS_EHT )); then
+            GEN="Wi-Fi 7 (802.11be)"
+        elif (( HAS_HE )); then
+            GEN="Wi-Fi 6 (802.11ax)"
+        elif (( HAS_VHT )); then
+            GEN="Wi-Fi 5 (802.11ac)"
+        elif (( HAS_HT )); then
+            GEN="Wi-Fi 4 (802.11n)"
+        else
+            GEN="legacy 802.11b/g"
+        fi
+
+        _ant=$(grep -m1 'Available Antennas:' <<< "$PHYINFO")
+        if [[ -n "$_ant" ]]; then
+            _tx=$(awk '{print $4}' <<< "$_ant")
+            _rx=$(awk '{print $6}' <<< "$_ant")
+            emit "  ${C_DIM}antenna${C_RESET} TX %s RX %s  ${C_DIM}(%s tx / %s rx elements)${C_RESET}\n" \
+                "${_tx:-?}" "${_rx:-?}" "$(bitcount "${_tx:-0}")" "$(bitcount "${_rx:-0}")"
+        fi
+
+        _modes=$(awk '
+            /Supported interface modes:/ { f = 1; next }
+            f && /^[[:space:]]*\* / { gsub(/^[[:space:]]*\* /, ""); out = out (out ? ", " : "") $0; next }
+            f { exit }
+            END { print out }' <<< "$PHYINFO")
+        [[ -n "$_modes" ]] && emit "  ${C_DIM}modes${C_RESET}  %s\n" "$_modes"
+
+        emit "  ${C_DIM}generation${C_RESET} ${C_BOLD}%s${C_RESET}\n" "$GEN"
+    fi
+
+    if (( is_primary )); then
+        [[ -n "$DRV" ]] && add_json_field driver "$DRV"
+        [[ -n "$DRV_VER" ]] && add_json_field driver_version "$DRV_VER"
+        [[ -n "$FW" ]] && add_json_field firmware "$FW"
+        [[ -n "$CHIP_JSON" ]] && add_json_field chipset "$CHIP_JSON"
+        [[ -n "$BANDS_STR" ]] && add_json_field bands "$BANDS_STR"
+        add_json_field wifi_generation "$GEN"
+    fi
+done
+
+# ============================================================================
+# SECTION 2: CURRENT LINK
+# ============================================================================
+section "2 · CURRENT LINK"
+
+SSID=""; BSSID=""; SIG_DBM=""; SIG_Q=""; CH=""; FREQ=""; BAND_L=""
+TXR=""; RXR=""; STD=""; SECURITY=""; KEYMGMT=""; COUNTRY=""; PS=""
+IFMODE=""; IP4=""; IP6=""; CONN_NAME=""; CONN_UUID=""
+
+if [[ -z "$IF" ]]; then
+    info "no wireless interface — nothing to read a link from"
+else
+    if have iw; then
+        LINK=$(run_to 5 iw dev "$IF" link 2>/dev/null)
+        if grep -q '^Connected to' <<< "$LINK"; then
+            ok "associated to an access point"
+            BSSID=$(awk 'NR==1 && /^Connected to/{print $3}' <<< "$LINK")
+            SSID=$(awk -F': ' '/SSID:/{print $2; exit}' <<< "$LINK")
+            FREQ=$(awk '/freq:/{print $2; exit}' <<< "$LINK")
+            SIG_DBM=$(awk '/signal:/{print $2; exit}' <<< "$LINK")
+            TXR=$(awk -F': ' '/tx bitrate:/{print $2; exit}' <<< "$LINK")
+            RXR=$(awk -F': ' '/rx bitrate:/{print $2; exit}' <<< "$LINK")
+            if [[ -n "$FREQ" ]]; then
+                IFS='|' read -r CH BAND_L <<< "$(chan_from_freq "$FREQ")"
+                FREQ="${FREQ%%.*}"
+            fi
+            if [[ "$SIG_DBM" =~ ^-?[0-9]+$ ]]; then
+                SIG_Q=$(( 2 * (SIG_DBM + 100) ))
+                (( SIG_Q < 0 )) && SIG_Q=0
+                (( SIG_Q > 100 )) && SIG_Q=100
+            fi
+            case "${TXR}${RXR}" in
+                *EHT*) STD="802.11be (Wi-Fi 7)" ;;
+                *HE*)  STD="802.11ax (Wi-Fi 6)" ;;
+                *VHT*) STD="802.11ac (Wi-Fi 5)" ;;
+                *HT*)  STD="802.11n (Wi-Fi 4)" ;;
+                *)     STD="legacy" ;;
+            esac
+        else
+            warnf "WifiLink" "not associated to any network (interface ${IF} is present but idle)" "check rfkill / radio: nmcli radio wifi"
+        fi
+        _info=$(run_to 5 iw dev "$IF" info 2>/dev/null)
+        IFMODE=$(awk '/^[[:space:]]*type /{print $2; exit}' <<< "$_info")
+        PS=$(awk '/Power save:/{print $3; exit}' <<< "$(run_to 5 iw dev "$IF" get power_save 2>/dev/null)")
+        COUNTRY=$(awk '/^country/{print $2; exit}' <<< "$(run_to 5 iw reg get 2>/dev/null)")
+        COUNTRY="${COUNTRY%:}"
+    else
+        info "iw not installed — link details (SSID / signal) unavailable"
+    fi
+
+    if have nmcli; then
+        while IFS= read -r _row; do
+            nm_split "$_row"
+            if [[ "${NM_F[2]:-}" == "802-11-wireless" && "${NM_F[3]:-}" == "$IF" ]]; then
+                CONN_NAME="${NM_F[0]}"; CONN_UUID="${NM_F[1]:-}"; break
+            fi
+        done < <(nmcli -t -f NAME,UUID,TYPE,DEVICE con show --active 2>/dev/null)
+        if [[ -n "$CONN_UUID" ]]; then
+            _km=$(nmcli -t -f 802-11-wireless-security.key-mgmt con show "$CONN_UUID" 2>/dev/null)
+            KEYMGMT="${_km#*:}"
+        fi
+        case "$KEYMGMT" in
+            sae)       SECURITY="WPA3-SAE" ;;
+            owe)       SECURITY="OWE (Enhanced Open)" ;;
+            wpa-psk)   SECURITY="WPA2-PSK" ;;
+            ieee8021x) SECURITY="Enterprise (WPA2/WPA3)" ;;
+            none)      SECURITY="Open / no encryption" ;;
+            "")        SECURITY="" ;;
+            *)         SECURITY="$KEYMGMT" ;;
+        esac
+        # fall back to the scan list's SECURITY column for our own BSSID
+        # only when the connection profile gave us nothing
+        if [[ -z "$KEYMGMT" && -n "$BSSID" ]]; then
+            _bup="${BSSID^^}"
+            while IFS= read -r _row; do
+                nm_split "$_row"
+                if [[ "${NM_F[1]:-}" == "$_bup" && -n "${NM_F[5]:-}" ]]; then
+                    SECURITY="${NM_F[5]}"; break
+                fi
+            done < <(nmcli -t -f SSID,BSSID,CHAN,SIGNAL,FREQ,SECURITY device wifi list --rescan no 2>/dev/null)
+        fi
+    fi
+
+    if have ip; then
+        IP4=$(ip -4 addr show dev "$IF" 2>/dev/null | awk '/inet /{print $2; exit}')
+        IP6=$(ip -6 addr show dev "$IF" scope global 2>/dev/null | awk '/inet6 /{print $2; exit}')
+    fi
+
+    if [[ -n "$SSID" ]]; then
+        emit "  ${C_DIM}ssid${C_RESET}    %s\n" "$SSID"
+        emit "  ${C_DIM}bssid${C_RESET}   %s\n" "$BSSID"
+        emit "  ${C_DIM}band${C_RESET}    %s · channel %s · %s MHz\n" "${BAND_L:-?}" "${CH:-?}" "${FREQ:-?}"
+        emit "  ${C_DIM}signal${C_RESET}  %s dBm (quality %s%%) · standard %s\n" "${SIG_DBM:-?}" "${SIG_Q:-?}" "${STD:-?}"
+        emit "  ${C_DIM}bitrate${C_RESET} tx %s · rx %s\n" "${TXR:-?}" "${RXR:-?}"
+        emit "  ${C_DIM}mode${C_RESET}    %s · power save %s\n" "${IFMODE:-?}" "${PS:-?}"
+        emit "  ${C_DIM}security${C_RESET} %s\n" "${SECURITY:-unknown}"
+        emit "  ${C_DIM}country${C_RESET} %s ${C_DIM}(regdomain)${C_RESET}\n" "${COUNTRY:-unknown}"
+        emit "  ${C_DIM}address${C_RESET} ipv4 %s · ipv6 %s\n" "${IP4:-none}" "${IP6:-none}"
+        emit "  ${C_DIM}connection${C_RESET} %s\n" "${CONN_NAME:-unknown} ${CONN_UUID:+($CONN_UUID)}"
+
+        add_json_field ssid "$SSID"
+        [[ -n "$BSSID" ]] && add_json_field bssid "$BSSID"
+        [[ -n "$BAND_L" ]] && add_json_field band "$BAND_L"
+        [[ "$CH" =~ ^[0-9]+$ ]] && add_json_field channel "$CH" 1
+        [[ "$FREQ" =~ ^[0-9]+$ ]] && add_json_field freq_mhz "$FREQ" 1
+        [[ "$SIG_DBM" =~ ^-?[0-9]+$ ]] && add_json_field signal_dbm "$SIG_DBM" 1
+        [[ "$SIG_Q" =~ ^[0-9]+$ ]] && add_json_field signal_quality "$SIG_Q" 1
+        [[ -n "$TXR" ]] && add_json_field tx_bitrate "$TXR"
+        [[ -n "$STD" ]] && add_json_field standard "$STD"
+        [[ -n "$SECURITY" ]] && add_json_field security "$SECURITY"
+        [[ -n "$COUNTRY" ]] && add_json_field country "$COUNTRY"
+        [[ -n "$PS" ]] && add_json_field power_save "$PS"
+        [[ -n "$IFMODE" ]] && add_json_field mode "$IFMODE"
+        [[ -n "$IP4" ]] && add_json_field ipv4 "$IP4"
+        [[ -n "$CONN_UUID" ]] && add_json_field connection_uuid "$CONN_UUID"
+    fi
+
+    if [[ "$SIG_DBM" =~ ^-?[0-9]+$ ]]; then
+        if (( SIG_DBM < -85 )); then
+            crit "very weak Wi-Fi signal: ${SIG_DBM} dBm — near the edge of association" "move closer to the AP, add a mesh node, or check the antenna"
+        elif (( SIG_DBM < -75 )); then
+            warnf "WifiSignal" "weak Wi-Fi signal: ${SIG_DBM} dBm — drops under load are likely" "reposition AP/client; 5 GHz reaches shorter than 2.4 GHz"
+        else
+            ok "signal ${SIG_DBM} dBm is healthy"
+        fi
+    fi
+    [[ "$SECURITY" == Open* ]] && warnf "WifiSecurity" "network '${SSID}' is OPEN — traffic is unencrypted" "enable WPA2/WPA3 on the router"
+    [[ "$PS" == "on" ]] && info "power save is ON — can add latency or drops (sudo iw dev $IF set power_save off)"
+fi
+
+# ============================================================================
+# SECTION 3: RFKILL / RADIO STATE
+# ============================================================================
+section "3 · RFKILL / RADIO STATE"
+
+RF_SOFT=0; RF_HARD=0; RF_FOUND=0
+if have rfkill; then
+    _rf=$(rfkill list 2>/dev/null)
+    _cur=0
+    while IFS= read -r _l; do
+        case "$_l" in
+            *": Wireless"*|*": WLAN"*) _cur=1; RF_FOUND=1 ;;
+            [0-9]*": "*)              _cur=0 ;;
+            *"Soft blocked: yes"*)    (( _cur )) && RF_SOFT=1 ;;
+            *"Hard blocked: yes"*)    (( _cur )) && RF_HARD=1 ;;
+        esac
+    done <<< "$_rf"
+    if (( RF_SOFT )); then
+        crit "Wi-Fi is SOFT-BLOCKED by rfkill — the radio is disabled in software" "rfkill unblock wifi"
+    elif (( RF_HARD )); then
+        crit "Wi-Fi is HARD-BLOCKED — a physical switch or BIOS setting is off" "toggle the laptop wireless key or enable WLAN in BIOS"
+    elif (( RF_FOUND )); then
+        ok "rfkill: wireless radio is not blocked"
+    else
+        info "rfkill lists no Wireless LAN entry"
+    fi
+    add_json_field rfkill_soft "$RF_SOFT" 1
+    add_json_field rfkill_hard "$RF_HARD" 1
+else
+    info "rfkill not installed — kill-switch state unknown"
+fi
+
+if have nmcli; then
+    _radio=$(nmcli -t -f WIFI radio 2>/dev/null)
+    if [[ "$_radio" == "disabled" ]]; then
+        crit "Wi-Fi radio is disabled in software (NetworkManager)" "nmcli radio wifi on"
+        add_json_field radio_enabled "false"
+    elif [[ -n "$_radio" ]]; then
+        ok "software radio: enabled"
+        add_json_field radio_enabled "true"
+    fi
+fi
+
+# ============================================================================
+# SECTION 4: NEIGHBOURS & CONGESTION
+# ============================================================================
+section "4 · NEIGHBOURS & CONGESTION"
+
+NLIST=""
+NLIST_FMT="none"
+declare -a ROWS=()
+
+if [[ -z "$IF" ]]; then
+    info "no wireless interface — skipping the neighbour scan"
+elif have nmcli; then
+    _rescan="no"
+    (( FORCE_SCAN )) && _rescan="yes"
+    NLIST=$(run_to 30 nmcli -t -f SSID,BSSID,CHAN,SIGNAL,FREQ,SECURITY device wifi list --rescan "$_rescan" 2>/dev/null)
+    SCAN_SRC="nmcli (--rescan ${_rescan})"
+    NLIST_FMT="nmcli"
+    if (( FORCE_SCAN && EUID != 0 )); then
+        info "not root — nmcli rescan used; 'sudo ./wifiz --scan' runs the kernel iw scan directly"
+    fi
+elif have iw; then
+    if [[ $EUID -eq 0 ]]; then
+        NLIST=$(run_to 30 iw dev "$IF" scan 2>/dev/null | awk '
+            /^BSS / {
+                if (b != "") printf "%s|%s|%s|%s|%s|%s\n", ssid, b, chan, sig, freq, sec
+                b = $2; sub(/\(.*/, "", b); ssid = ""; chan = ""; sig = ""; freq = ""; sec = ""
+            }
+            /^[[:space:]]*SSID:/ { ssid = substr($0, index($0, ":") + 2); gsub(/\|/, " ", ssid) }
+            /^[[:space:]]*signal:/ { sig = $2 }
+            /^[[:space:]]*freq:/ { freq = $2 }
+            /DS Parameter set: channel/ { for (i = 1; i <= NF; i++) if ($i == "channel") chan = $(i + 1) }
+            /^[[:space:]]*RSN:/ { sec = "WPA2" }
+            /^[[:space:]]*WPA:/ { if (sec == "") sec = "WPA" }
+            END { if (b != "") printf "%s|%s|%s|%s|%s|%s\n", ssid, b, chan, sig, freq, sec }
+        ')
+        SCAN_SRC="iw dev scan (root)"
+        NLIST_FMT="iwscan"
+    else
+        info "kernel scan needs root — run: sudo ./wifiz --scan   (or install network-manager for nmcli)"
+        SCAN_SRC="denied (needs root)"
+    fi
+else
+    info "neither nmcli nor iw available — cannot list neighbours"
+fi
+
+if [[ -n "$NLIST" ]]; then
+    _bup="${BSSID^^}"
+    while IFS= read -r _row; do
+        [[ -z "$_row" ]] && continue
+        if [[ "$NLIST_FMT" == "iwscan" ]]; then
+            IFS='|' read -r _ssid _b _ch _sig _fr _sec <<< "$_row"
+        else
+            nm_split "$_row"
+            _ssid="${NM_F[0]:-}"; _b="${NM_F[1]:-}"; _ch="${NM_F[2]:-}"
+            _sig="${NM_F[3]:-}"; _fr="${NM_F[4]:-}"; _sec="${NM_F[5]:-}"
+        fi
+        # a stray '|' in an SSID would corrupt downstream column parsing
+        _ssid="${_ssid//|/ }"
+        # our own AP is not a neighbour
+        [[ -n "$_bup" && "${_b^^}" == "$_bup" ]] && continue
+        if [[ -z "$_ch" || "$_ch" == "0" ]]; then
+            IFS='|' read -r _ch2 _ghz2 <<< "$(chan_from_freq "$_fr")"
+            [[ -n "$_ch2" ]] && _ch="$_ch2"
+        fi
+        [[ -z "$_ch" ]] && continue
+        [[ "$_sig" =~ ^-?[0-9]+$ ]] || _sig=0
+        # iw scan reports dBm; normalise to nmcli's 0-100 quality scale
+        if (( _sig < 0 )); then
+            _sig=$(( 2 * (_sig + 100) ))
+            (( _sig < 0 )) && _sig=0
+            (( _sig > 100 )) && _sig=100
+        fi
+        _ghz3=""
+        if [[ -n "$_fr" ]]; then
+            _fn="${_fr%% *}"
+            if [[ "$_fn" =~ ^[0-9]+$ ]]; then
+                if (( _fn < 3000 )); then _ghz3="2.4"; elif (( _fn < 5925 )); then _ghz3="5"; else _ghz3="6"; fi
+            fi
+        fi
+        NEIGH_TOTAL=$((NEIGH_TOTAL + 1))
+        CH_COUNT[$_ch]=$(( ${CH_COUNT[$_ch]:-0} + 1 ))
+        if (( _sig > ${CH_STRONG[$_ch]:--100} )); then CH_STRONG[$_ch]="$_sig"; fi
+        [[ -n "$_ghz3" ]] && CH_BAND[$_ch]="$_ghz3"
+        ROWS+=("$_ch|$_ssid|$_sig|$_sec")
+    done <<< "$NLIST"
+fi
+
+add_json_field neighbours "$NEIGH_TOTAL" 1
+info "scan source: $SCAN_SRC · $NEIGH_TOTAL nearby access point(s)"
+if [[ -n "$NLIST" && $NEIGH_TOTAL -eq 0 ]]; then
+    info "neighbour list empty — NetworkManager may be down, or the scan cache is cold (try --scan)"
+fi
+
+if (( NEIGH_TOTAL > 0 )); then
+    _max=1
+    for _c in "${!CH_COUNT[@]}"; do (( CH_COUNT[$_c] > _max )) && _max=${CH_COUNT[$_c]}; done
+    while IFS= read -r _c; do
+        [[ -z "$_c" ]] && continue
+        _n=${CH_COUNT[$_c]}
+        _s=${CH_STRONG[$_c]:-?}
+        _w=$(( _n * 28 / _max )); (( _w < 1 )) && _w=1
+        _bar=$(printf '%*s' "$_w" ''); _bar="${_bar// /█}"
+        _col="$C_GREEN"
+        (( _n >= 6 )) && _col="$C_RED"
+        (( _n >= 3 && _n < 6 )) && _col="$C_YELLOW"
+        _mark=""
+        [[ -n "$CH" && "$_c" == "$CH" ]] && _mark="  ${C_BOLD}← you are here${C_RESET}"
+        _plur=""; (( _n > 1 )) && _plur="s"
+        emit "  ch %-4s ${_col}%s${C_RESET} %d AP%s  strongest %s%%%s\n" \
+            "$_c" "$_bar" "$_n" "$_plur" "$_s" "$_mark"
+    done < <(printf '%s\n' "${!CH_COUNT[@]}" | sort -n)
+
+    info "strongest neighbours:"
+    while IFS='|' read -r _c _ssid _sig _sec; do
+        [[ -z "$_c" ]] && continue
+        [[ -z "$_ssid" ]] && _ssid="(hidden)"
+        emit "   ${C_DIM}ch %-4s${C_RESET} %3s%%  %-26s %s\n" "$_c" "$_sig" "$(trunc "$_ssid" 26)" "${_sec:-}"
+    done < <(printf '%s\n' "${ROWS[@]}" | sort -t'|' -k3 -rn | head -6)
+fi
+
+if [[ -n "$CH" && -n "$BAND_L" ]] && (( NEIGH_TOTAL > 0 )); then
+    CUR_CH_APS=${CH_COUNT[$CH]:-0}
+    add_json_field current_channel_aps "$CUR_CH_APS" 1
+    if (( CUR_CH_APS >= 4 )); then
+        warnf "WifiCongestion" "channel $CH ($BAND_L) is crowded — $CUR_CH_APS other AP(s) share it (co-channel interference)" \
+            "change the router channel — see the cleaner pick below"
+    elif (( CUR_CH_APS >= 1 )); then
+        info "channel $CH: $CUR_CH_APS neighbour AP(s) on the same channel"
+    else
+        ok "channel $CH is clear of co-channel neighbours"
+    fi
+
+    if [[ "$BAND_L" == "2.4 GHz" ]]; then
+        _adj=0
+        for _c in "${!CH_COUNT[@]}"; do
+            _d=$(( _c - CH )); (( _d < 0 )) && _d=$((-_d))
+            (( _d == 0 )) && continue
+            (( _d <= 4 )) && _adj=$(( _adj + CH_COUNT[_c] ))
+        done
+        info "2.4 GHz overlap: $CUR_CH_APS co-channel + $_adj adjacent-channel AP(s) (20 MHz channels overlap within ±4)"
+        _best=""; _bestload=9999
+        for _cand in 1 6 11; do
+            _load=0
+            for _c in "${!CH_COUNT[@]}"; do
+                _d=$(( _c - _cand )); (( _d < 0 )) && _d=$((-_d))
+                (( _d <= 4 )) && _load=$(( _load + CH_COUNT[_c] ))
+            done
+            (( _load < _bestload )) && { _bestload=$_load; _best=$_cand; }
+        done
+        _curload=$(( CUR_CH_APS + _adj ))
+        if [[ -n "$_best" ]] && (( _best != CH && _bestload < _curload )); then
+            info "cleaner 2.4 GHz channel: $_best (≈$_bestload APs in range vs $_curload where you are) — set it on the router"
+        fi
+    else
+        _best=""; _bestn=9999
+        for _c in "${!CH_COUNT[@]}"; do
+            [[ "${CH_BAND[$_c]:-}" == "${BAND_L%% *}" ]] || continue
+            (( CH_COUNT[_c] < _bestn )) && { _bestn=${CH_COUNT[_c]}; _best=$_c; }
+        done
+        if [[ -n "$_best" && "$_best" != "$CH" ]] && (( _bestn < CUR_CH_APS )); then
+            info "quietest observed $BAND_L channel: $_best ($_bestn APs vs $CUR_CH_APS on $CH)"
+        fi
+    fi
+fi
+
+# ============================================================================
+# SECTION 5: CONNECTIVITY
+# ============================================================================
+section "5 · CONNECTIVITY"
+
+GW=""; GW_LOSS=-1; GW_AVG=""; EXT_LOSS=-1; EXT_AVG=""; DNS_OK=-1
+
+if ! have ip; then
+    info "ip (iproute2) not installed — cannot read routes"
+else
+    GW=$(ip route show default 2>/dev/null | awk -v ifc="$IF" '$1=="default" && $4=="dev" && $5==ifc {print $3; exit}')
+    [[ -z "$GW" ]] && GW=$(ip route show default 2>/dev/null | awk '$1=="default"{print $3; exit}')
+    if [[ -z "$GW" ]]; then
+        if [[ -n "$IP4" ]]; then
+            warnf "Routing" "no default route — the interface has an address but cannot reach other networks" "ip route; check the AP/DHCP lease"
+        else
+            info "no default route (not connected)"
+        fi
+    else
+        emit "  ${C_DIM}gateway${C_RESET} %s\n" "$GW"
+    fi
+fi
+
+if [[ -n "$GW" ]] && have ping; then
+    _p=$(run_to 6 ping -c 2 -W 1 -n "$GW" 2>&1)
+    GW_LOSS=$(grep -oE '[0-9]+% packet loss' <<< "$_p" | grep -oE '^[0-9]+')
+    GW_AVG=$(awk -F'[=/]' '/^rtt|^round-trip/{print $6}' <<< "$_p")
+    [[ "$GW_LOSS" =~ ^[0-9]+$ ]] || GW_LOSS=-1
+    if [[ "$GW_LOSS" == "100" ]]; then
+        crit "gateway $GW is unreachable (100% packet loss)" "check the AP/router and: ip route; ping $GW"
+    elif [[ "$GW_LOSS" =~ ^[0-9]+$ ]] && (( GW_LOSS > 0 )); then
+        warnf "Connectivity" "gateway $GW loses ${GW_LOSS}% of packets (avg ${GW_AVG:-?} ms)" "flaky link — check signal, channel congestion and driver logs"
+    elif [[ "$GW_LOSS" =~ ^[0-9]+$ ]]; then
+        ok "gateway $GW: 0% loss, avg ${GW_AVG:-?} ms"
+    fi
+    add_json_field gw "$GW"
+    add_json_field gw_loss_pct "$GW_LOSS" 1
+elif [[ -n "$GW" ]]; then
+    info "ping not installed — gateway reachability untested"
+fi
+
+if [[ -n "$GW" && "$GW_LOSS" != "100" ]] && have ping; then
+    _p=$(run_to 8 ping -c 3 -W 1 -n 1.1.1.1 2>&1)
+    EXT_LOSS=$(grep -oE '[0-9]+% packet loss' <<< "$_p" | grep -oE '^[0-9]+')
+    EXT_AVG=$(awk -F'[=/]' '/^rtt|^round-trip/{print $6}' <<< "$_p")
+    [[ "$EXT_LOSS" =~ ^[0-9]+$ ]] || EXT_LOSS=-1
+    if [[ "$EXT_LOSS" == "100" ]]; then
+        warnf "Connectivity" "1.1.1.1 unreachable — no external connectivity (or ICMP is blocked upstream)" "test another host; run ./dnsz if only names fail"
+    elif [[ "$EXT_LOSS" =~ ^[0-9]+$ ]] && (( EXT_LOSS > 0 )); then
+        warnf "Connectivity" "external link loses ${EXT_LOSS}% of packets (avg ${EXT_AVG:-?} ms)" "congested channel or upstream trouble — compare with the gateway result above"
+    elif [[ "$EXT_LOSS" =~ ^[0-9]+$ ]]; then
+        ok "internet path (1.1.1.1): 0% loss, avg ${EXT_AVG:-?} ms"
+    fi
+    add_json_field ext_loss_pct "$EXT_LOSS" 1
+elif [[ "$GW_LOSS" == "100" ]]; then
+    info "skipping the 1.1.1.1 check — the gateway is already unreachable"
+fi
+
+if have getent; then
+    if run_to 4 getent hosts one.one.one.one >/dev/null 2>&1; then
+        DNS_OK=1
+        ok "DNS resolves (one.one.one.one)"
+    else
+        DNS_OK=0
+        warnf "DnsResolution" "DNS lookup failed — name resolution is broken" "check ./dnsz and /etc/resolv.conf"
+    fi
+    add_json_field dns_ok "$DNS_OK" 1
+else
+    info "getent not available — DNS check skipped"
+fi
+
+# ============================================================================
+# SECTION 6: RECOMMENDATIONS
+# ============================================================================
+section "6 · RECOMMENDATIONS"
+
+rec() { emit "  ${C_CYAN}#%d${C_RESET} ${C_DIM}→${C_RESET} %s\n" "$1" "$2"; }
+
+_n=0
+(( FORCE_SCAN == 0 )) && { _n=$((_n+1)); rec "$_n" "Refresh the AP list with a real scan: ./wifiz --scan (sudo ./wifiz --scan for the kernel scan)"; }
+_n=$((_n+1)); rec "$_n" "Watch a flaky link live: ./wifiz --watch 5   (Ctrl+C to stop)"
+_n=$((_n+1)); rec "$_n" "Full network stack check (routes, DNS, sockets): ./networkz"
+[[ -n "$PS" && "$PS" == "on" ]] && { _n=$((_n+1)); rec "$_n" "Stop adapter power saving: sudo iw dev $IF set power_save off"; }
+(( RF_SOFT || RF_HARD )) && { _n=$((_n+1)); rec "$_n" "Unblock the radio: rfkill unblock wifi  (hard block = physical switch)"; }
+[[ -n "$CH" && -n "$BAND_L" ]] && (( ${CH_COUNT[$CH]:-0} >= 4 )) && \
+    { _n=$((_n+1)); rec "$_n" "Move off the crowded channel — 2.4 GHz non-overlapping picks are 1 / 6 / 11"; }
+[[ "$SIG_DBM" =~ ^-?[0-9]+$ ]] && (( SIG_DBM < -75 )) && \
+    { _n=$((_n+1)); rec "$_n" "Improve the signal: reposition the AP, add a mesh node, or try 2.4 GHz for range"; }
+[[ "$SECURITY" == Open* ]] && { _n=$((_n+1)); rec "$_n" "Secure the network: enable WPA2/WPA3 on the router (this link is open)"; }
+_n=$((_n+1)); rec "$_n" "Driver/firmware playbooks for the radio: ./driverz"
+
+# ---------- Verdict ----------
+section "VERDICT"
+
+ELAPSED=$(( $(date +%s) - START_TS ))
+
+if (( CRITICAL > 0 )); then
+  printf "  ${C_RED}${C_BOLD}CRITICAL${C_RESET}: %d critical issue(s) found\n" "$CRITICAL"
+  EXIT=2
+elif (( WARNINGS > 0 )); then
+  printf "  ${C_YELLOW}${C_BOLD}WARNINGS${C_RESET}: %d warning(s)\n" "$WARNINGS"
+  EXIT=1
+else
+  printf "  ${C_GREEN}${C_BOLD}HEALTHY${C_RESET}: no issues detected\n"
+  EXIT=0
+fi
+
+printf "  ${C_DIM}Scan completed in %ds at %s${C_RESET}\n" "$ELAPSED" "$(date '+%H:%M:%S')"
+chart_findings
+
+# ---------- JSON output ----------
+if [[ $JSON_OUT -eq 1 ]]; then
+    [[ -n "${_JSON_FD4:-}" ]] && exec 1>&4
+  FIELDS=$(IFS=,; echo "${JSON_FIELDS[*]}")
+  printf '{"script":"wifiz","host":"%s","timestamp":"%s",%s,"warnings":%d,"critical":%d,"exit":%d}\n' \
+    "$HOSTNAME_SHORT" "$TIMESTAMP" "$FIELDS" "$WARNINGS" "$CRITICAL" "$EXIT"
+    exec 1>&2
+fi
+
+# ---------- Watch loop ----------
+if [[ "${WATCH_INTERVAL:-0}" -gt 0 && "${JSON_OUT:-0}" -eq 0 ]]; then
+    trap 'exit 0' INT TERM
+    while true; do
+        sleep "$WATCH_INTERVAL"
+        printf "\n${C_DIM}── refresh ──${C_RESET}\n"
+        START_TS=$(date +%s)
+        exec "$0" "${ARGS[@]}"
+    done
+fi
+
+# ---------- Run Comparison Finalize ----------
+if declare -f run_comparison_finalize >/dev/null 2>&1; then run_comparison_finalize 2>/dev/null; fi
+
+# ---------- AI verdict (opt-in via --ai) ----------
+if [[ "${AI_VERDICT:-}" == "1" ]]; then
+    ai_emit_verdict "summary" "wifiz complete: iface=$IF ssid=$SSID signal=$SIG_DBM neighbours=$NEIGH_TOTAL warnings=$WARNINGS critical=$CRITICAL" 2>/dev/null || true
+fi
+
+exit $EXIT

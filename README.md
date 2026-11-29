@@ -55,8 +55,8 @@ export PATH="$PWD:$PATH"       # or: ln -s "$PWD" ~/.local/bin/ztools
 | `livez` | Adaptive live system monitor (btop/htop-style, pure bash) |
 | `loginz` | Bad-login analyst: who knocked, did they get in, what next |
 | `logz` | System log scanner (errors & warnings) |
-| `memoryz` | RAM / memory subsystem diagnostic |
-| `networkz` | Comprehensive network diagnostic |
+| `memoryz` | RAM / memory subsystem diagnostic — plus the exact DDR type, speed, timings & part numbers of every module (SPD, no root) |
+| `networkz` | Comprehensive network diagnostic — plus adapter chipsets/IDs, drivers, link rates and the full Wi-Fi radio spec |
 | `nextz` | "What should I run next?" — prescriptive router over recent findings |
 | `pciz` | PCI/PCIe bus diagnostic |
 | `portz` | Listening Services & Exposure Auditor |
@@ -74,7 +74,7 @@ export PATH="$PWD:$PATH"       # or: ln -s "$PWD" ~/.local/bin/ztools
 | `slowz` | System slowness diagnostic tool |
 | `sniffz` | Locate the person on the other end of your call — or, with `--all`, every connection and where it lives |
 | `soundz` | Audio stack diagnostic: cards, mixers, server routing, "why silent" |
-| `specz` | Full hardware specification report |
+| `specz` | Full hardware specification report (memory details decoded from SPD, works without root) |
 | `speedz` | System Speed Consultant |
 | `sqlz` | PostgreSQL cluster diagnostic |
 | `sshauditz` | SSH Configuration & Authorized Keys Security Auditor |
@@ -88,6 +88,7 @@ export PATH="$PWD:$PATH"       # or: ln -s "$PWD" ~/.local/bin/ztools
 | `usbz` | USB bus diagnostic |
 | `websitez` | Universal Website Audit & Diagnostics |
 | `whoisz` | Standalone deep WHOIS audit |
+| `wifiz` | Wi-Fi diagnostic: hardware specs, link quality, RF state, channel congestion |
 | `helpz` | Cheat-sheet: lists every tool, `helpz <tool>` shows its header docs |
 
 ## Highlights
@@ -109,6 +110,9 @@ export PATH="$PWD:$PATH"       # or: ln -s "$PWD" ~/.local/bin/ztools
   outgoing tree and refuses to publish credentials or personal paths.
 - **`depz`** — dependency doctor: finds the optional helpers the suite wants
   and installs the ones your distro can provide.
+- **`wifiz`** — Wi-Fi down? Adapter chipset/driver/firmware, link quality and
+  security, rfkill state, per-channel neighbour congestion with a cleaner
+  channel picked for you, and a fast gateway/DNS connectivity check.
 - **`chartz`** — text-mode charts for any data you pipe into it.
 - **`helpz`** — self-documenting: drop a new `*z` script in and it appears
   automatically (keep the `# name - desc` + `#   ./name ...` header style).
