@@ -10,6 +10,12 @@
 # reachability tests against major endpoints (Google, Cloudflare, Facebook /
 # Meta, LinkedIn, Apple, Microsoft, GitHub, Amazon) with mini-graphs.
 #
+# NETWORK HARDWARE section: the exact identity of every adapter — PCI/USB
+# vendor:device ids, chipset name, driver + firmware version, negotiated link
+# rate — and for Wi-Fi the whole radio spec: bands/channels, Wi-Fi generation
+# (4/5/6/6E/7), max channel width, MIMO streams, TX power, max PHY rate,
+# regulatory domain and the current association.
+#
 # Usage:
 #   ./networkz                        # Full scan
 #   ./networkz --quick                # Faster scan (3 pings, no sniff)
@@ -381,6 +387,233 @@ if [[ -z "$IFACE" ]]; then
   IFACE=$(ip route show default 2>/dev/null | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
 fi
 [[ -n "$IFACE" ]] && info "Active interface: ${C_BOLD}${C_CYAN}$IFACE${C_RESET}"
+
+# ============================================================================
+# SECTION 1.5: Network hardware — chipsets, drivers, link rates, Wi-Fi radio
+# ----------------------------------------------------------------------------
+# What the NIC actually is: PCI/USB identity, driver + firmware, negotiated
+# link rate, and for wireless the full radio spec (bands, channels, Wi-Fi
+# generation, antenna config, TX power, max PHY rate, regulatory domain).
+# Everything here is read locally — no root, no network round trips.
+# ============================================================================
+section "NETWORK HARDWARE"
+
+# ethtool_field <iface> <field> — one line out of "ethtool -i"
+ethtool_field() {
+  command -v ethtool >/dev/null 2>&1 || return 0
+  # values contain colons ("bus-info: 0000:00:1f.6"), so strip the key instead
+  # of splitting the line on colons
+  ethtool -i "$1" 2>/dev/null | awk -v k="$2" 'index($0, k ":") == 1 { sub("^[^:]*:[[:space:]]*", ""); print; exit }'
+}
+# radio_kv <key> <record> — one key=value line out of the parsed phy dump
+radio_kv() {
+  awk -F= -v k="$1" '$1 == k { print substr($0, index($0, "=") + 1); exit }' <<< "$2"
+}
+
+NW_NIC=0
+WIFI_IFACES=()
+WIFI_DRV=""; WIFI_FW=""
+NW_HW_JSON="{}"
+
+subsec "Adapters"
+printf "  ${C_DIM}%-18s %-9s %-10s %-14s %s${C_RESET}\n" \
+  "Interface" "State" "Rate" "Driver" "Chipset / device ID"
+printf "  ${C_DIM}%-18s %-9s %-10s %-14s %s${C_RESET}\n" \
+  "------------------" "---------" "----------" "--------------" "---------------------------"
+
+for netdev in /sys/class/net/*; do
+  [[ -e "$netdev" ]] || continue
+  dev=$(basename "$netdev")
+  NW_NIC=$((NW_NIC + 1))
+  vid=""; pid=""; dpath=""; chip=""; devid=""
+
+  state=$(cat "$netdev/operstate" 2>/dev/null); state=${state:-unknown}
+  speed=$(cat "$netdev/speed" 2>/dev/null)
+  if [[ "$speed" =~ ^[0-9]+$ ]] && (( speed > 0 )); then
+    speed_s="${speed} Mb/s"
+  elif [[ -d "$netdev/wireless" ]] && command -v iw >/dev/null 2>&1; then
+    # sysfs has no rate for radios — take the live tx bitrate instead
+    wrate=$(iw dev "$dev" link 2>/dev/null | awk '/^\ttx bitrate:/{ print int($3); exit }')
+    if [[ -n "$wrate" ]]; then speed_s="${wrate} Mb/s"; else speed_s="-"; fi
+  else
+    speed_s="-"
+  fi
+
+  drv=$(ethtool_field "$dev" driver)
+  fw=$(ethtool_field "$dev" firmware-version)
+  bus=$(ethtool_field "$dev" bus-info)
+
+  if [[ "$bus" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]+$ ]] && command -v lspci >/dev/null 2>&1; then
+    # PCI NIC: "00:1f.6 Ethernet controller [0200]: Intel ... [8086:15f9] (rev 11)"
+    raw=$(lspci -nn -s "$bus" 2>/dev/null | head -1)
+    raw=${raw#* }                                       # drop the slot
+    raw=$(sed -E 's/ \[[0-9a-f]{4}\]:/:/' <<< "$raw") # class code -> colon
+    devid=$(grep -oE '\[[0-9a-f]{4}:[0-9a-f]{4}\]' <<< "$raw" | head -1 | tr -d '[]')
+    chip=${raw%% \[*}
+    chip=${chip%:}
+  elif [[ "$bus" =~ ^[0-9]+-[0-9.]+:[0-9.]+$ ]] && command -v lsusb >/dev/null 2>&1; then
+    # USB NIC: ids live on the device or its parent directory
+    dpath=$(readlink -f "$netdev/device" 2>/dev/null)
+    for cand in "$dpath" "$(dirname "$dpath")"; do
+      if [[ -f "$cand/idVendor" ]]; then
+        vid=$(cat "$cand/idVendor" 2>/dev/null); pid=$(cat "$cand/idProduct" 2>/dev/null); break
+      fi
+    done
+    if [[ -n "$vid" ]]; then
+      devid="$vid:$pid"
+      chip=$(lsusb -d "$devid" 2>/dev/null | sed -E 's/^Bus [0-9]+ Device [0-9]+: ID [0-9a-f]{4}:[0-9a-f]{4}[[:space:]]*//')
+      [[ -z "$chip" ]] && chip="USB device"
+    fi
+  fi
+
+  if [[ -z "$drv" && -z "$chip" ]]; then
+    drv="virtual"; chip="software device (loopback/tunnel/bridge)"
+  fi
+  [[ -z "$chip" ]] && chip="—"
+  if [[ -n "$devid" ]]; then
+    # keep the vendor:device id visible even when the name has to be cut
+    chip="$(trunc "$chip" 50) [$devid]"
+  else
+    chip="$(trunc "$chip" 62)"
+  fi
+
+  [[ -d "$netdev/wireless" ]] && WIFI_IFACES+=("$dev")
+
+  col="$C_GREEN"
+  [[ "$state" == "down" ]] && col="$C_DIM"
+  [[ "$state" == "unknown" || "$state" == "dormant" ]] && col="$C_YELLOW"
+  printf "  ${C_BOLD}%-18s${C_RESET} ${col}%-9s${C_RESET} %-10s %-14s %s\n" \
+    "$(trunc "$dev" 18)" "$state" "$speed_s" "$(trunc "${drv:-—}" 14)" "$(trunc "$chip" 62)"
+  [[ -n "$fw" ]] && info "$dev firmware: $fw"
+  if [[ "$state" == "up" && "$speed_s" != "-" && "$dev" == e* ]]; then
+    if (( speed < 1000 )); then
+      warn "$dev linked at ${speed} Mb/s — Gigabit needs a Cat5e cable, a Gigabit switch port and a NIC that supports it"
+    else
+      ok "$dev: ${speed} Mb/s full link"
+    fi
+  fi
+done
+
+if (( ${#WIFI_IFACES[@]} == 0 )); then
+  info "No wireless interfaces detected"
+fi
+
+# ---- Wi-Fi radio details --------------------------------------------------
+for dev in "${WIFI_IFACES[@]}"; do
+  command -v iw >/dev/null 2>&1 || { info "install iw for Wi-Fi radio details"; break; }
+
+  phy=$(iw dev "$dev" info 2>/dev/null | awk '/^\twiphy/ { print "phy" $2 }')
+  phyinfo=$(iw phy "${phy:-}" info 2>/dev/null)
+  [[ -z "$phyinfo" ]] && phyinfo=$(iw phy 2>/dev/null)
+  [[ -z "$phyinfo" ]] && continue
+
+  RADIO=$(printf '%s\n' "$phyinfo" | awk '
+    function hex2dec(h,   i, c, v, n) {
+      h = tolower(h); sub(/^0x/, "", h); n = 0
+      for (i = 1; i <= length(h); i++) {
+        c = substr(h, i, 1); v = index("0123456789abcdef", c) - 1
+        if (v < 0) return -1
+        n = n * 16 + v
+      }
+      return n
+    }
+    function popcnt(n,   c) { c = 0; while (n > 0) { c += n % 2; n = int(n / 2) } return c }
+    /^Wiphy /            { wiphy = $2 }
+    /^[[:space:]]*Band 1:/ { band = 1 }
+    /^[[:space:]]*Band 2:/ { band = 2 }
+    /^[[:space:]]*Band 3:/ { band = 3 }
+    /^[[:space:]]*Band 4:/ { band = 4 }
+    /MHz \[/ {
+      if (band == 1) b1++; else if (band == 2) b2++; else if (band == 3) b3++; else if (band == 4) b4++
+      if (match($0, /\(([0-9.]+) dBm\)/)) {
+        v = substr($0, RSTART + 1, RLENGTH - 1); sub(/ dBm\)/, "", v)
+        if (v + 0 > txp) txp = v + 0
+      }
+    }
+    /Available Antennas:/ { txm = $4; rxm = $6 }
+    /Max RX data rate:|highest supported:/ {
+      for (i = 1; i <= NF; i++) if ($(i + 1) == "Mbps") { v = $i + 0; if (v > maxrate) maxrate = v }
+    }
+    /EHT Capabilities/ { gen = 7 }
+    /HE Capabilities/  { if (gen < 6) gen = 6 }
+    /VHT Capabilities/ { if (gen < 5) gen = 5 }
+    /HT20\/HT40/       { if (gen < 4) gen = 4; if (w < 40) w = 40 }
+    /Supported Channel Width:/ { if ($0 ~ /160 MHz/) w = 160; else if ($0 ~ /80/) w = 80 }
+    /short GI \(160 MHz\)/ { w = 160 }
+    /short GI \(80 MHz\)/  { if (w < 80) w = 80 }
+    END {
+      if (w == 0) {
+        if (gen >= 6) w = 160; else if (gen == 5) w = 80
+        else if (gen == 4) w = 40; else w = 20
+      }
+      ntx = (txm == "" ? 0 : popcnt(hex2dec(txm)))
+      nrx = (rxm == "" ? 0 : popcnt(hex2dec(rxm)))
+      printf "wiphy=%s\n", wiphy
+      printf "b1=%d\nb2=%d\nb3=%d\nb4=%d\n", b1 + 0, b2 + 0, b3 + 0, b4 + 0
+      printf "txp=%d\n", txp + 0
+      printf "ntx=%d\nnrx=%d\n", ntx, nrx
+      printf "maxrate=%d\n", maxrate + 0
+      printf "gen=%d\nwidth=%d\n", gen + 0, w
+    }')
+
+  RW=$(radio_kv wiphy "$RADIO")
+  RB1=$(radio_kv b1 "$RADIO"); RB2=$(radio_kv b2 "$RADIO")
+  RB3=$(radio_kv b3 "$RADIO"); RB4=$(radio_kv b4 "$RADIO")
+  TXP=$(radio_kv txp "$RADIO")
+  NTX=$(radio_kv ntx "$RADIO"); NRX=$(radio_kv nrx "$RADIO")
+  MAXRATE=$(radio_kv maxrate "$RADIO")
+  GEN=$(radio_kv gen "$RADIO"); WIDTH=$(radio_kv width "$RADIO")
+
+  case "$GEN" in
+    7) GEN_NAME="Wi-Fi 7 (802.11be)" ;;
+    6) GEN_NAME="Wi-Fi 6/6E (802.11ax)" ;;
+    5) GEN_NAME="Wi-Fi 5 (802.11ac)" ;;
+    4) GEN_NAME="Wi-Fi 4 (802.11n)" ;;
+    *) GEN_NAME="Wi-Fi (802.11 legacy)" ;;
+  esac
+
+  BANDS=""
+  (( RB1 > 0 )) && BANDS+="2.4 GHz (${RB1} ch), "
+  (( RB2 > 0 )) && BANDS+="5 GHz (${RB2} ch), "
+  (( RB3 > 0 )) && BANDS+="6 GHz (${RB3} ch), "
+  (( RB4 > 0 )) && BANDS+="60 GHz (${RB4} ch), "
+  BANDS=${BANDS%, }; [[ -z "$BANDS" ]] && BANDS="unknown"
+
+  WIFI_DRV=$(ethtool_field "$dev" driver)
+  WIFI_FW=$(ethtool_field "$dev" firmware-version)
+
+  subsec "Wi-Fi radio — $dev (${phy:-phy?} · ${WIFI_DRV:-driver?})"
+  emit "  ${C_DIM}%-18s${C_RESET} ${C_BOLD}%s${C_RESET}\n" "Generation" "$GEN_NAME — up to ${WIDTH} MHz"
+  emit "  ${C_DIM}%-18s${C_RESET} %s\n" "Bands / channels" "$BANDS"
+  emit "  ${C_DIM}%-18s${C_RESET} %s×%s MIMO ${C_DIM}(TX×RX streams)${C_RESET}\n" "Antennas" "${NTX:-?}" "${NRX:-?}"
+  emit "  ${C_DIM}%-18s${C_RESET} %s dBm\n" "Max TX power" "${TXP:-?}"
+  emit "  ${C_DIM}%-18s${C_RESET} %s Mbps\n" "Max PHY rate" "${MAXRATE:-?}"
+  [[ -n "$WIFI_FW" ]] && emit "  ${C_DIM}%-18s${C_RESET} %s\n" "Firmware" "$WIFI_FW"
+
+  REG=$(iw reg get 2>/dev/null | awk '/^country /{ print $2; exit }' | tr -d ':')
+  emit "  ${C_DIM}%-18s${C_RESET} country %s\n" "Regulatory" "${REG:-?}"
+
+  LINK=$(iw dev "$dev" link 2>/dev/null)
+  if [[ "$LINK" == Connected* ]]; then
+    L_SSID=$(awk -F': *' '/^\tSSID:/{ print $2; exit }' <<< "$LINK")
+    L_FREQ=$(awk '/^\tfreq:/{ print $2; exit }' <<< "$LINK")
+    L_SIG=$(awk '/^\tsignal:/{ print $2; exit }' <<< "$LINK")
+    L_TXR=$(awk '/^\ttx bitrate:/{ print $3" "$4; exit }' <<< "$LINK")
+    L_CH=$(iw dev "$dev" info 2>/dev/null | awk '/^\tchannel/{ print $2; exit }')
+    emit "  ${C_DIM}%-18s${C_RESET} ${C_CYAN}%s${C_RESET} · channel %s (${L_FREQ:-?} MHz) · %s dBm · tx %s\n" \
+      "Connected" "${L_SSID:-?}" "${L_CH:-?}" "${L_SIG:-?}" "${L_TXR:-?}"
+  else
+    info "$dev is not associated with an access point"
+  fi
+
+  NW_HW_JSON=$(printf '{"wifi_iface":"%s","wifi_phy":"%s","wifi_driver":"%s","wifi_fw":"%s","wifi_gen":%s,"wifi_width_mhz":%s,"wifi_max_mbps":%s,"wifi_streams":"%sx%s","wifi_bands":"%s"}' \
+    "$dev" "${RW:-}" "${WIFI_DRV:-}" "${WIFI_FW:-}" "${GEN:-0}" "${WIDTH:-0}" "${MAXRATE:-0}" \
+    "${NTX:-0}" "${NRX:-0}" "$BANDS")
+done
+
+NW_HW_JSON=$(printf '{"nic_count":%d,"wifi_count":%d,"hardware":%s}' \
+  "$NW_NIC" "${#WIFI_IFACES[@]}" "$NW_HW_JSON")
+emit "  ${C_DIM}Adapters found: %d (wireless: %d)${C_RESET}\n" "$NW_NIC" "${#WIFI_IFACES[@]}"
 
 # ============================================================================
 # SECTION 2: Routing table
@@ -1271,9 +1504,9 @@ else
   # JSON output
   exec 1>&3
   exec 3>&-
-  printf '{"timestamp":"%s","hostname":"%s","public_ip":"%s","iface":"%s","warnings":%d,"critical":%d,"duration_s":%d,"priv":"%s"}\n' \
+  printf '{"timestamp":"%s","hostname":"%s","public_ip":"%s","iface":"%s","warnings":%d,"critical":%d,"duration_s":%d,"priv":"%s","adapters":%s}\n' \
     "$TIMESTAMP" "$HOSTNAME_SHORT" "${PUBLIC_IP:-}" "$IFACE" \
-    "$WARNINGS" "$CRITICAL" "$DURATION" "$PRIV_LEVEL"
+    "$WARNINGS" "$CRITICAL" "$DURATION" "$PRIV_LEVEL" "${NW_HW_JSON:-}"
 fi
 
 # ---------- AI verdict (opt-in via --ai) ----------
