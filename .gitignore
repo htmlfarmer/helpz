@@ -18,3 +18,7 @@ __pycache__/
 *.wim
 *.esd
 *.qcow2
+
+# personal local artifacts — never part of the published toolbox
+/hivv-report-*.md
+/opencode.jsonc
