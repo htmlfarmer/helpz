@@ -1534,6 +1534,31 @@ if [[ $JSON_OUT -eq 0 ]]; then
   printf "\n"
 fi
 
+# ONE-PAGE KPIs (lib/page.sh) — the headline box above, in grid form.
+# pg_kpi/pg_note are no-ops unless this run is paged, so --ai/--json are safe.
+if [[ -n "${CPU_MODEL:-}" ]]; then
+  pg_note "${CPU_MODEL}"
+fi
+pg_kpi "🖥️" "system" "${SYS_PROD:-?}" -1
+pg_kpi "⚙️" "cpu" "${CPU_CORES:-?}C/${CPU_CPUS:-?}T" -1
+pg_kpi "🧠" "ram" "${MEMTOTAL_GB:-?} GB" -1
+if [[ -n "${TOTAL_DISK_CAP:-}" ]]; then
+  pg_kpi "💾" "storage" "$(humansize "$TOTAL_DISK_CAP")" -1
+fi
+# short GPU model: the name in brackets of the last adapter lspci listed
+# (Quadro K1200 …) — GPU_SHORT above is a 50-char line, too wide for a cell.
+_pz_gpu=""
+if [[ -n "${GPU_LIST:-}" ]]; then
+  while IFS= read -r _pz_line; do
+    [[ "$_pz_line" == *"["*"]"* ]] || continue
+    _pz_g="${_pz_line#*\[}"; _pz_g="${_pz_g%%\]*}"
+    [[ -n "$_pz_g" ]] && _pz_gpu="$_pz_g"
+  done <<< "$GPU_LIST"
+fi
+if [[ -n "$_pz_gpu" ]]; then
+  pg_kpi "🎮" "gpu" "${_pz_gpu:0:16}" -1
+fi
+
 # ============================================================================
 # SECTION 17: Copy-Paste Quick Reference Table
 # ============================================================================

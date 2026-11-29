@@ -409,6 +409,23 @@ MOUNT_COUNT=$(findmnt -no TARGET,SOURCE,FSTYPE 2>/dev/null \
   | awk '$2 ~ /^\/dev\// {c++} END{print c+0}')
 JSON_FIELDS+=("\"mounts\":$MOUNT_COUNT")
 
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the numbers the headline box above already
+# chose as important, in a form that fits one screen. No-op when not paged.
+# --------------------------------------------------------------------------
+pg_kpi "💽" "disks" "${TOTAL_DISKS:-0} · $(humansize "${TOTAL_CAP:-0}")" -1
+pg_kpi "🗄" "parts" "${TOTAL_PARTS:-0} · ${MOUNT_COUNT:-0} mounts" -1
+if [[ ${#FS_CHART_ROWS[@]} -gt 0 ]]; then
+  _top=$(printf '%s\n' "${FS_CHART_ROWS[@]}" | sort -rn | head -1)
+  _tp=${_top%% *}; _tm=${_top#* }
+  pg_kpi "📁" "busiest fs" "${_tp}% ${_tm##*/}" "${_tp}"
+fi
+if (( ${ERR_COUNT:-0} == 0 )); then
+  pg_kpi "🩺" "dmesg" "no I/O errors" -1
+else
+  pg_kpi "🩺" "dmesg" "${ERR_COUNT} errors" -1
+fi
+
 H1="Disks:        $TOTAL_DISKS (capacity: $(humansize "$TOTAL_CAP"))"
 H2="Partitions:   $TOTAL_PARTS"
 H3="Mounts:       $MOUNT_COUNT active"

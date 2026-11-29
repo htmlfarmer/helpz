@@ -111,6 +111,7 @@ HELPEOF
       exit 0 ;;
     --ai)         AI_VERDICT=1 ;;
     --no-ai)      AI_VERDICT=0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -575,6 +576,16 @@ H2="Boot time:    ${TOTAL_TIME:-unknown}"
 H3="Messages:     ${TOTAL_MSG} at level ${LEVEL}"
 H4="Issues:       $TOTAL_ISSUES across categories"
 H5="Failed units: $([[ $HAVE_ANALYZE -eq 1 ]] && systemctl --no-pager --state=failed --plain 2>/dev/null | grep -c '\.service' || true)"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the headline box, compressed. pg_kpi is a
+# no-op unless this run is paged, so --all/--json are untouched.
+# --------------------------------------------------------------------------
+pg_kpi "🕐" "boot time" "${TOTAL_TIME:-?}" -1
+pg_kpi "📨" "messages" "${TOTAL_MSG:-0} ${LEVEL}" -1
+pg_kpi "⚠️" "issues" "${TOTAL_ISSUES:-0}" -1
+_fz_failed="${H5#Failed units: }"
+[[ -n "$_fz_failed" ]] && pg_kpi "❌" "failed units" "$_fz_failed" -1
 
 widest=0
 for line in "$H1" "$H2" "$H3" "$H4" "$H5"; do

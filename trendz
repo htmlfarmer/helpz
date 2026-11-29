@@ -482,6 +482,14 @@ if [[ "$MODE" == "overview" ]]; then
     info "${C_BOLD}$toolcount${C_RESET} $tw · ${C_BOLD}$total${C_RESET} $rw since ${C_DIM}$(date -d "@$oldest" '+%Y-%m-%d' 2>/dev/null || echo "?")${C_RESET} · ${C_DIM}$HIST_DIR${C_RESET}"
     info "${C_DIM}Δ = this run vs the median of the previous $WINDOW runs (\"common\") · drift skips dur/psi_* — they are live samples${C_RESET}"
 
+    # ONE-PAGE KPIs (lib/page.sh) — history totals above the table.
+    # pg_kpi is a no-op unless this run is paged; --json is untouched.
+    pg_kpi "📚" "tools" "${toolcount} tracked" -1
+    pg_kpi "🏃" "runs" "${total} recorded" -1
+    if [[ -n "$oldest" ]]; then
+        pg_kpi "📅" "since" "$(date -d "@$oldest" '+%Y-%m-%d' 2>/dev/null || echo "?")" -1
+    fi
+
     printf -v h1 '%-16s' "TOOL"
     printf -v h2 '%6s'   "RUNS"
     printf -v h3 '%7s'   "BOOTS"

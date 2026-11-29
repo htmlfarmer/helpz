@@ -430,6 +430,17 @@ done <<< "$CMD_OUT"
 emit "  %s\n" "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 info "Total active listeners: $TOTAL_LISTENERS (Wildcard/Exposed: $WILDCARD_LISTENERS, Local/Loopback: $LOOPBACK_LISTENERS)"
 
+# ONE-PAGE KPIs (lib/page.sh) — the exposure numbers the audit above just
+# counted. pg_kpi is a no-op unless this run is paged, so --all/--json and
+# pipes keep the exact same report.
+# --------------------------------------------------------------------------
+pg_kpi "🔌" "listeners" "${TOTAL_LISTENERS} total" -1
+if (( TOTAL_LISTENERS > 0 )); then
+    pg_kpi "🌐" "exposed" "${WILDCARD_LISTENERS} wildcard" $(( WILDCARD_LISTENERS * 100 / TOTAL_LISTENERS ))
+fi
+pg_kpi "🔁" "loopback" "${LOOPBACK_LISTENERS} local" -1
+pg_kpi "⚠️" "high risk" "${RISK_CRITICAL} crit ${RISK_HIGH} high" -1
+
 # ---------- Risk Distribution Chart ----------
 if [[ "$JSON_OUT" -eq 0 ]]; then
     subsec "Exposure risk distribution"

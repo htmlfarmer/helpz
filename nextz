@@ -130,6 +130,15 @@ fi
 total_pts=0
 for t in "${!PICKSCORE[@]}"; do total_pts=$((total_pts + ${PICKSCORE[$t]})); done
 maxp=$(printf '%s\n' "${PICKSCORE[@]}" | sort -rn | head -1)
+
+# ONE-PAGE KPIs (lib/page.sh) — how urgent, how much, over what window.
+# pg_kpi is a no-op unless this run is paged: the ranked list is unchanged.
+pg_kpi "🧭" "picks" "${#PICK[@]} tools" -1
+pg_kpi "🔥" "urgency" "${total_pts} pts" -1
+pg_kpi "⏱️" "window" "${SINCE_H}h of logs" -1
+if [[ "${v:-}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "💾" "root fs" "${v}%" "${v}"
+fi
 declare -A RSHOW=()
 for t in $(printf '%s\n' "${!PICK[@]}" | while read -r k; do [[ -n "$k" ]] && printf '%s\t%s\n' "${PICKSCORE[$k]:-0}" "$k"; done | sort -rn | cut -f2); do
     [[ -z "${PICK[$t]:-}" ]] && continue

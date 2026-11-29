@@ -1307,6 +1307,11 @@ report_candidates() {
     done <<< "$SORTED_FLOWS"
     table_end
     (( more > 0 )) && info "${more} more flow(s) not shown — ./sniffz --list dumps every one"
+
+    # ONE-PAGE KPIs (lib/page.sh): how much there is to look at.
+    pg_kpi "🔌" "flows" "${i:-0} candidates" -1
+    (( ${NOISE_COUNT:-0} > 0 )) && pg_kpi "🙈" "noise" "${NOISE_COUNT} system svc" -1
+    (( ${more:-0} > 0 )) && pg_kpi "➕" "hidden" "${more} not shown" -1
     (( NOISE_COUNT > 0 )) && info "${NOISE_COUNT} system-service flow(s) hidden (DNS/DHCP/NTP/mDNS/…)"
     info "UDP only — ./sniffz --all lists every TCP connection too, each with its city/state/country"
     [[ -n "$WATCH_NOTE" ]] && info "$WATCH_NOTE"

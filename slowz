@@ -1396,6 +1396,26 @@ if [[ -n "$TOP_PID" ]]; then
   info "  ${C_CYAN}sudo kill -15 $TOP_PID${C_RESET}                                  # graceful stop"
 fi
 
+# ---------- One-page KPIs ----------
+# ONE-PAGE KPIs (lib/page.sh) — load vs cores, RAM, swap and the slowest
+# subsystem: the numbers the sections above already reported. pg_kpi is a
+# no-op unless this run is paged, so --json and the test harness are untouched.
+if [[ -n "${LOAD1:-}" && -n "${CPU_COUNT:-}" ]]; then
+  # load is a decimal (4.40) — hand the raw ratio to pg_kpi, which does the
+  # percentage maths safely, never in bash arithmetic.
+  pg_kpi "📈" "load" "${LOAD1}/${CPU_COUNT}" \
+    "$(awk -v l="$LOAD1" -v c="$CPU_COUNT" 'BEGIN{ if (c > 0) printf "%.1f", (l * 100) / c; else print 0 }')"
+fi
+if [[ -n "${USED_PCT:-}" ]]; then
+  pg_kpi "🧠" "ram" "${USED_PCT}%" "${USED_PCT}"
+fi
+if [[ -n "${SWAP_PCT:-}" ]]; then
+  pg_kpi "💾" "swap" "${SWAP_PCT}%" "${SWAP_PCT}"
+fi
+if [[ -n "${PRIMARY:-}" ]]; then
+  pg_kpi "🐌" "bottleneck" "${PRIMARY} ${PRIMARY_PCT:-0}%" "${PRIMARY_PCT:-0}"
+fi
+
 # ---------- Verdict ----------
 section "VERDICT"
 if (( CRITICAL > 0 )); then

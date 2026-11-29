@@ -51,13 +51,13 @@ chart_color_ok() {
 chart_c() {         # chart_c <color-name> — empty string when colour is off
     chart_color_ok || { printf ''; return 0; }
     case "$1" in
-        red)     printf '\033[31m' ;;
-        green)   printf '\033[32m' ;;
-        yellow)  printf '\033[33m' ;;
-        blue)    printf '\033[34m' ;;
-        magenta) printf '\033[35m' ;;
-        cyan)    printf '\033[36m' ;;
-        white)   printf '\033[37m' ;;
+        red)     printf '\033[91m' ;;
+        green)   printf '\033[92m' ;;
+        yellow)  printf '\033[93m' ;;
+        blue)    printf '\033[94m' ;;
+        magenta) printf '\033[95m' ;;
+        cyan)    printf '\033[96m' ;;
+        white)   printf '\033[97m' ;;
         dim)     printf '\033[2m' ;;
         bold)    printf '\033[1m' ;;
         reset)   printf '\033[0m' ;;

@@ -171,6 +171,7 @@ while [[ $i -lt $# ]]; do
         --user-cron-only)       ONLY_USER_CRON=1 ;;
         --ai)                  AI_VERDICT=1 ;;
         --no-ai)               AI_VERDICT=0 ;;
+        --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
         *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
     esac
     i=$((i+1))
@@ -197,6 +198,16 @@ else
     C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""
     C_MAGENTA=""; C_CYAN=""
 fi
+
+# ---------- one-page mode ----------
+# cronz deliberately does not source lib/common.sh, so it wires the page
+# machinery itself (same pattern as printerz): sourcing defines pg_* and the
+# argument normalisation; pg_init — called BEFORE any output and before
+# run_comparison_init tees stdout — decides whether this run is paged and
+# installs the EXIT trap that draws the page. See lib/page.sh.
+PAGE_LIB="$SCRIPT_DIR/lib/page.sh"
+[[ -r "$PAGE_LIB" ]] && source "$PAGE_LIB"
+if declare -F pg_init >/dev/null 2>&1; then pg_init "$@" || true; fi
 
 # Initialize run comparison (skip for JSON mode)
 if [[ "$JSON_OUT" != "1" ]]; then
@@ -406,6 +417,7 @@ audit_etc_crontab() {
         check_suspicious "$command" "/etc/crontab:$count"
     done < /etc/crontab
     info "Total active entries: $count"
+    CRONTAB_N=$count
     info "Edit /etc/crontab with: sudo nano /etc/crontab"
 }
 
@@ -466,6 +478,7 @@ audit_cron_d() {
     done <<< "$files"
     bar_chart "Jobs per /etc/cron.d file" "${chart_rows[@]}"
     info "Total /etc/cron.d jobs: $total_jobs"
+    CRON_D_N=$total_jobs
 }
 
 # ─── 3. /etc/cron.{hourly,daily,weekly,monthly}/ ─────────────────────────
@@ -566,6 +579,7 @@ audit_user_crontabs() {
         chart_rows+=("$count $user")
     done <<< "$files"
 
+    USER_CRON_N=$(grep -c . <<< "$files" || true)
     bar_chart "Jobs per user crontab" "${chart_rows[@]}"
     info "Per-user crontabs are owned by the user and mode 600"
     info "Edit with: crontab -e (your user) or sudo crontab -u <user> -e"
@@ -620,6 +634,7 @@ audit_systemd_timers() {
     printf "${C_DIM}  %-35s %-22s %-12s %s${C_RESET}\n" "TIMER" "NEXT RUN" "STATE" "UNIT FILE"
     printf "  %s\n" "─────────────────────────────────────────────────────────────────────────────"
 
+    TIMER_N=$(grep -c . <<< "$timer_units" || true)
     while IFS= read -r unit; do
         [[ -z "$unit" ]] && continue
         local timer_name="${unit%.timer}"
@@ -820,6 +835,16 @@ if [[ $JSON_OUT -eq 1 ]]; then
     (( SUSPECT_TOTAL > 0 )) && exit 2 || exit 0
     exec 1>&2
 fi
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the audit totals in one glance.
+# pg_kpi is a no-op unless this run is paged; --json stays untouched.
+# --------------------------------------------------------------------------
+pg_kpi "🕵️" "suspect jobs" "$SUSPECT_TOTAL" -1
+pg_kpi "📜" "crontab lines" "${CRONTAB_N:-0}" -1
+pg_kpi "📁" "cron.d jobs" "${CRON_D_N:-0}" -1
+pg_kpi "⏱️" "systemd timers" "${TIMER_N:-0}" -1
+pg_kpi "👤" "user crontabs" "${USER_CRON_N:-0}" -1
 
 section "VERDICT"
 if (( SUSPECT_TOTAL > 0 )); then

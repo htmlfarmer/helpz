@@ -596,6 +596,30 @@ else
     info "${C_RED}Significant speed gains available. Start with the top recommendation.${C_RESET}"
 fi
 
+# ONE-PAGE KPIs (lib/page.sh) — the score above plus the numbers the boot,
+# memory and PSI sections already reported. pg_kpi is a no-op unless this run
+# is paged, so --json and the test harness are untouched.
+if [[ -n "${score:-}" ]]; then
+    # score is 0..100 and "higher is better": the bar shows the missing points.
+    pg_kpi "🏆" "score" "${score}/100" "$((100 - score))"
+fi
+if [[ -n "${boot_s:-}" ]]; then
+    pg_kpi "🕐" "boot" "${boot_s}s" "${boot_s}"
+fi
+if [[ -n "${mem_used_pct:-}" ]]; then
+    pg_kpi "🧠" "ram" "${mem_used_pct}%" "${mem_used_pct}"
+fi
+if [[ -n "${swap_pct:-}" ]]; then
+    pg_kpi "💾" "swap" "${swap_pct}%" "${swap_pct}"
+fi
+if [[ -n "${PRIMARY:-}" ]]; then
+    # PRIMARY_PCT is a decimal (3.00) — pg_kpi normalises it, bash must not.
+    pg_kpi "🐌" "bottleneck" "${PRIMARY} ${PRIMARY_PCT:-0}%" "${PRIMARY_PCT:-0}"
+fi
+if [[ -n "${governor:-}" ]]; then
+    pg_kpi "⚙️" "governor" "${governor}" -1
+fi
+
 # ─── ADVICE — sorted by score ──────────────────────────────────────────────
 if [[ $QUIET -eq 0 ]] && [[ ${#ADVICE[@]} -gt 0 ]]; then
     section "RECOMMENDATIONS — SORTED BY IMPACT"

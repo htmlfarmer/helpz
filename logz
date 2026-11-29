@@ -152,6 +152,7 @@ HELPEOF
       exit 0 ;;
     --ai)        AI_VERDICT=1 ;;
     --no-ai)     AI_VERDICT=0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -181,8 +182,11 @@ if [[ $SINCE_SET -eq 1 && -z "$SINCE" ]]; then
 fi
 
 # ---------- Interactive time window prompt ----------
-# Only ask if --since was NOT explicitly passed AND we have a TTY and not in JSON mode
-if [[ $SINCE_SET -eq 0 && $JSON_OUT -eq 0 ]]; then
+# Only ask if --since was NOT explicitly passed AND we have a TTY and not in JSON mode.
+# Paged runs (PG_ACTIVE=1) skip it too: stdout is captured into the report, so
+# the user cannot SEE this prompt, yet its read would still steal stdin —
+# consuming the page menu's key and blocking for the timeout.
+if [[ $SINCE_SET -eq 0 && $JSON_OUT -eq 0 && "${PG_ACTIVE:-0}" -ne 1 ]]; then
   if [[ -t 0 ]]; then
     printf "${C_BOLD}Time window to scan:${C_RESET}\n"
     printf "  ${C_CYAN}1)${C_RESET} Last 1 minute     ${C_CYAN}2)${C_RESET} Last 5 minutes     ${C_CYAN}3)${C_RESET} Last 10 minutes\n"
@@ -405,8 +409,12 @@ if [[ $EUID -ne 0 ]]; then
     ok "sudo available (cached, no password needed)"
     SUDO="sudo"
     NEEDS_SUDO=false
-  elif [[ $JSON_OUT -eq 0 ]] && { [[ -t 0 ]] || [[ -n "${SUDO_ASKPASS:-}" ]]; }; then
-    # Interactive session - ask once, clearly, and explain why
+  elif [[ $JSON_OUT -eq 0 ]] && { [[ -n "${SUDO_ASKPASS:-}" ]] || { [[ "${PG_ACTIVE:-0}" -ne 1 ]] && [[ -t 0 ]]; }; }; then
+    # Interactive session - ask once, clearly, and explain why.
+    # Paged runs (PG_ACTIVE=1) skip the prompt: the report is captured to a
+    # file while sudo would still write its password prompt to /dev/tty, where
+    # nothing can answer it (it blocks forever). Cache a ticket first
+    # (sudo -v), or PAGE_MODE=0 ./logz, to get the interactive prompt.
     printf "  ${C_CYAN}→${C_RESET} authenticating with sudo ${C_DIM}(one prompt, then cached ~15 min)${C_RESET}\n"
     if sudo -v 2>/dev/null; then
       ok "sudo credentials accepted"
@@ -444,7 +452,11 @@ if [[ $HAVE_JOURNALCTL -eq 1 ]]; then
     # EXIT, not RETURN: a top-level RETURN trap never fires for a script
     # (only for sourced files/functions), so every run used to leak its
     # journal dump into /tmp.
-    trap "rm -f '$JOURNAL_CACHE' 2>/dev/null" EXIT
+    # This trap REPLACES pg_init's `pg_finish $?` trap, and logz prints its
+    # own verdict (it never reaches emit_verdict) — so chain pg_finish here
+    # or the one-page mode never draws. rc is captured first because
+    # declare -F would overwrite $?. No-op when this run was not paged.
+    trap "_pgz_rc=\$?; rm -f '$JOURNAL_CACHE' 2>/dev/null; if declare -F pg_finish >/dev/null 2>&1; then pg_finish \"\$_pgz_rc\" || true; fi; exit \$_pgz_rc" EXIT
     cmd=()
     [[ -n "$SUDO" ]] && cmd+=("$SUDO")
     cmd+=(journalctl --no-pager -q "${JOURNAL_WIN[@]}")
@@ -1475,6 +1487,26 @@ REC_FILE=$(mktemp)
 # from the commands that belong to it.
 sed 's/^/  /' "$REC_FILE"
 rm -f "$REC_FILE"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the numbers the verdict is built from.
+# pg_kpi is a no-op unless this run is paged; --json/--all stay untouched.
+# --------------------------------------------------------------------------
+if [[ -n "${FAILED:-}" ]]; then
+  pg_kpi "🛑" "failed units" "$FAILED" -1
+fi
+if [[ -n "${OOM:-}" ]]; then
+  pg_kpi "🧠" "oom kills" "$OOM" -1
+fi
+if [[ -n "${SEGFAULT:-}" ]]; then
+  pg_kpi "💥" "segfaults" "$SEGFAULT" -1
+fi
+if [[ -n "${AUTH_LOG_FAILS:-}" ]]; then
+  pg_kpi "🔑" "auth fails" "$AUTH_LOG_FAILS" -1
+fi
+if [[ -n "${SSH_FAIL:-}" ]]; then
+  pg_kpi "🌐" "ssh failures" "$SSH_FAIL" -1
+fi
 
 # ============================================================================
 # VERDICT

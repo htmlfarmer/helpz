@@ -115,6 +115,7 @@ WARNING → INVESTIGATION COMMANDS
 
 HELPEOF
       exit 0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "wifiz: unknown option $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -857,6 +858,22 @@ _n=$((_n+1)); rec "$_n" "Full network stack check (routes, DNS, sockets): ./netw
     { _n=$((_n+1)); rec "$_n" "Improve the signal: reposition the AP, add a mesh node, or try 2.4 GHz for range"; }
 [[ "$SECURITY" == Open* ]] && { _n=$((_n+1)); rec "$_n" "Secure the network: enable WPA2/WPA3 on the router (this link is open)"; }
 _n=$((_n+1)); rec "$_n" "Driver/firmware playbooks for the radio: ./driverz"
+
+# ---------- One-page KPIs (lib/page.sh) ----------
+# The link numbers a reader wants before any prose. No-op when not paged.
+if [[ "${SIG_DBM:-}" =~ ^-?[0-9]+$ ]]; then
+  pg_kpi "📶" "signal" "${SIG_DBM} dBm" -1
+fi
+if [[ -n "${CH:-}" ]]; then
+  pg_kpi "📻" "channel" "ch ${CH} ${BAND_L:-}" -1
+fi
+if [[ -n "${TXR:-}" ]]; then
+  pg_kpi "⚡" "link" "${TXR%% *} Mbps" -1
+fi
+pg_kpi "👥" "neighbours" "${NEIGH_TOTAL:-0} APs" -1
+if [[ "${GW_LOSS:-}" =~ ^[0-9]+$ ]]; then
+  pg_kpi "📉" "gw loss" "${GW_LOSS}%" "${GW_LOSS}"
+fi
 
 # ---------- Verdict ----------
 section "VERDICT"

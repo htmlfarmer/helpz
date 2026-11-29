@@ -116,6 +116,7 @@ WARNING → INVESTIGATION COMMANDS
 
 HELPEOF
       exit 0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -703,6 +704,26 @@ DMESG_R=$(cat /proc/sys/kernel/dmesg_restrict 2>/dev/null)
 # SECTION 8: Headline box
 # ============================================================================
 section "MEMORY HEADLINE"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the numbers the headline box above already
+# chose as important, in a form that fits one screen. No-op when not paged.
+# --------------------------------------------------------------------------
+if [[ -n "${USE_PCT:-}" ]]; then
+  pg_kpi "🧠" "ram" "${USE_PCT}% of $(humansize $(kb_to_b ${MEMTOTAL_KB:-0}))" "${USE_PCT}"
+fi
+if [[ -n "${SW_PCT:-}" && "${SWTOTAL_KB:-0}" -gt 0 ]]; then
+  pg_kpi "💾" "swap" "${SW_PCT}% of $(humansize $(kb_to_b ${SWTOTAL_KB}))" "${SW_PCT}"
+fi
+if [[ -n "${TOP_COMM:-}" ]]; then
+  pg_kpi "📦" "top hog" "${TOP_COMM} ${TOP_PCT:-0}%" "${TOP_PCT:-0}"
+fi
+if [[ -n "${SPD_TYPE:-}" ]]; then
+  pg_kpi "🧵" "dimm" "${SPD_TYPE} ${SPD_SPEED:-}" -1
+fi
+if [[ -n "${OOM_KILL:-}" ]]; then
+  pg_kpi "☠️" "oom kills" "${OOM_KILL} since boot" -1
+fi
 
 if [[ $JSON_OUT -eq 0 ]]; then
   BOX_W=58

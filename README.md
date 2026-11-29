@@ -17,8 +17,28 @@ whole library lives in one folder you drop on your `PATH`.
 ```bash
 git clone <your-fork-url> helpz && cd helpz
 export PATH="$PWD:$PATH"       # or: ln -s "$PWD" ~/.local/bin/ztools
-./helpz                        # meet every tool
+./helpz                        # one screen: status, vital signs, what to run
 ```
+
+## One page, then a letter
+
+Every diagnostic tool answers in **one screen** — verdict badge, a KPI grid
+with bars, the findings that matter, and what to do next — then waits for a
+single keypress instead of burying you in 300 lines:
+
+```bash
+./cpuz               # one page, then:  [b] section  [a] all  [j] json  [q] quit
+./cpuz --all         # the whole report            (also: -a, -v, --verbose)
+./cpuz --page        # the one page only, then exit (pipes, scripts, AI)
+./cpuz --json | jq   # untouched — JSON never gets the menu
+PAGE_MODE=0 ./cpuz   # the old behaviour, for tests and orchestrators
+```
+
+Piped or scripted runs always get the **full** report — a machine reading a
+command's output wants everything and cannot press keys. While you read the
+page, the JSON view is already being built in the background, so `[j]` is
+instant. The page auto-fits the terminal: 24 rows gets 24 rows, a tall
+terminal gets more. See [PAGE-MODE.md](PAGE-MODE.md) for the internals.
 
 ## The tools
 

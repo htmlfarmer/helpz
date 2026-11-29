@@ -492,6 +492,8 @@ do_sample() {
         fi
         check_temp_pkg "$pkg_c" "$pkg_trip" "$pkg_crit" "$hwmon_rows"
         JSON_FIELDS+=("\"cpu_package_c\":$pkg_c" "\"cpu_trip_c\":${pkg_trip:-0}" "\"cpu_crit_c\":${pkg_crit:-0}")
+        # kept for the one-page KPIs at the verdict (locals die with do_sample)
+        PKG_C_PAGE="$pkg_c"; PKG_TRIP_PAGE="${pkg_trip:-0}"
         [[ -n "$amb_c" ]] && JSON_FIELDS+=("\"ambient_c\":$amb_c")
     else
         warn "no CPU package temperature exposed"
@@ -532,6 +534,7 @@ do_sample() {
         # distribution: hottest vs coolest (numeric rows only)
         local hottest coolest
         hottest=$(awk -F'\t' '$2 ~ /^[0-9]+$/ {print $2}' <<<"$rows" | sort -rn | head -1)
+        HOT_PAGE="$hottest"   # one-page KPI at the verdict
         coolest=$(awk  -F'\t' '$2 ~ /^[0-9]+$/ {print $2}' <<<"$rows" | sort -n  | head -1)
         if [[ -n "$hottest" && -n "$coolest" ]]; then
             emit "\n  ${C_DIM}spread: ${coolest}C .. ${hottest}C  (delta $((hottest - coolest))C)${C_RESET}\n"
@@ -578,6 +581,7 @@ do_sample() {
         local rate=$(( (r2 - r1) / 3 ))
         emit "  ${C_DIM}current rate: ${rate} events/sec${C_RESET}\n"
         JSON_FIELDS+=("\"throttle_count\":$tcount" "\"throttle_ratio_pct\":$ratio_pct")
+        THR_RATIO_PAGE="$ratio_pct"   # one-page KPI at the verdict
 
         if (( rate > 0 )); then
             warnf "Thermal" "CPU is throttling right now (${rate}/s) — cooling cannot keep up with the current load" \
@@ -1033,6 +1037,30 @@ elif (( WATCH_INTERVAL > 0 )); then
     done
 else
     do_sample
+fi
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the thermal numbers the sections above
+# already reported, kept for the page. No-op when this run is not paged.
+# --------------------------------------------------------------------------
+if [[ -n "${PKG_C_PAGE:-}" ]]; then
+    if [[ "${PKG_TRIP_PAGE:-0}" =~ ^[0-9]+$ ]] && (( PKG_TRIP_PAGE > 0 )); then
+        pg_kpi "🌡️" "package" "${PKG_C_PAGE}/${PKG_TRIP_PAGE}°C" "$(( PKG_C_PAGE * 100 / PKG_TRIP_PAGE ))"
+    else
+        pg_kpi "🌡️" "package" "${PKG_C_PAGE}°C" "${PKG_C_PAGE}"
+    fi
+fi
+if [[ -n "${THR_RATIO_PAGE:-}" ]]; then
+    # decimal ("0.0", "12.5") — pg_kpi normalises it, never bash arithmetic
+    pg_kpi "🔥" "throttle" "${THR_RATIO_PAGE}%" "${THR_RATIO_PAGE}"
+fi
+if [[ -n "${HOT_PAGE:-}" && "${HOT_PAGE}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "🥵" "hottest" "${HOT_PAGE}°C" "${HOT_PAGE}"
+fi
+if [[ -r /proc/loadavg ]]; then
+    _l1=$(awk '{print $1}' /proc/loadavg)
+    _nc=$(nproc 2>/dev/null || echo 1)
+    pg_kpi "📈" "load" "${_l1} / ${_nc}" "$(awk -v l="$_l1" -v c="$_nc" 'BEGIN{ if (c > 0) printf "%.1f", (l * 100) / c; else print -1 }')"
 fi
 
 # ---------- Verdict ----------

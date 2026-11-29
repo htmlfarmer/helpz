@@ -141,6 +141,7 @@ HELPEOF
       exit 0 ;;
     --ai)        AI_VERDICT=1 ;;
     --no-ai)     AI_VERDICT=0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -834,7 +835,10 @@ printf "  ${C_DIM}%-22s %-15s %8s %8s %8s %8s %5s   %s${C_RESET}\n" \
 # Speed: pre-fire all 11 endpoint probes in parallel. Each probe writes its
 # result line to a tmpfile; the display loop below just reads them.
 NET_TMP=$(mktemp -d -p "${TMPDIR:-/tmp}" 2>/dev/null || mktemp -d)
-trap 'rm -rf "$NET_TMP"' EXIT
+# Keep networkz's own cleanup, but do NOT clobber lib/page.sh's EXIT trap: the
+# one-page view is drawn from that trap when this run is paged (pg_finish is a
+# no-op otherwise, and the exit status is preserved) — same as filez.
+trap 'rc=$?; rm -rf "$NET_TMP"; if declare -F pg_finish >/dev/null 2>&1; then pg_finish "$rc"; fi' EXIT
 declare -a NET_PIDS=()
 declare -a NET_ORDER=()
 i=0
@@ -1481,6 +1485,23 @@ rec "Check ${C_BOLD}/etc/resolv.conf${C_RESET} if DNS is slow (use 1.1.1.1 or 8.
 # ============================================================================
 # VERDICT
 # ============================================================================
+# ONE-PAGE KPIs (lib/page.sh) — the network numbers a reader wants first.
+# pg_kpi is a no-op unless this run is paged: the full report and --json
+# are byte-for-byte unchanged.
+if [[ -n "${PUBLIC_IP:-}" ]]; then
+  pg_kpi "🌐" "public ip" "${PUBLIC_IP}" -1
+fi
+if [[ "${PEAK_MBPS_INT:-0}" =~ ^[0-9]+$ ]] && (( PEAK_MBPS_INT > 0 )); then
+  pg_kpi "⬇️" "peak down" "${PEAK_MBPS_INT} Mbps" -1
+fi
+if [[ "${L_SIG:-}" =~ ^-?[0-9]+$ ]]; then
+  pg_kpi "📶" "wifi signal" "${L_SIG} dBm" -1
+fi
+if [[ "${TOTAL:-0}" =~ ^[0-9]+$ ]]; then
+  pg_kpi "🎧" "listeners" "${TOTAL} sockets" -1
+fi
+pg_kpi "🤝" "established" "${TOTAL_CONN:-0} conn" -1
+
 DURATION=$(($(date +%s) - START_TS))
 
 if [[ $JSON_OUT -eq 0 ]]; then

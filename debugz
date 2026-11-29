@@ -271,6 +271,29 @@ if has_cmd journalctl; then
     fi
 fi
 
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the dashboard numbers above, in grid form.
+# pg_kpi is a no-op unless this run is paged; --json/--pid stay untouched.
+# --------------------------------------------------------------------------
+if [[ -n "${load1:-}" ]]; then
+    pg_kpi "📈" "load" "$load1" -1
+fi
+if [[ -n "${up_sec:-}" ]]; then
+    pg_kpi "⏱️" "uptime" "$((up_sec / 3600))h$(((up_sec % 3600) / 60))m" -1
+fi
+if [[ -n "${used_pct:-}" ]]; then
+    pg_kpi "🧠" "ram" "${used_pct}%" "$used_pct"
+fi
+if [[ -n "${df_root:-}" ]]; then
+    pg_kpi "💾" "root fs" "${df_root}%" "$df_root"
+fi
+if [[ -n "${err_count:-}" ]]; then
+    pg_kpi "🔥" "dmesg errs" "$err_count" -1
+fi
+if [[ -n "${jctl_n:-}" ]]; then
+    pg_kpi "📜" "journal errs" "$jctl_n" -1
+fi
+
 # ───────────────────────────────────────────────────────────────────────────
 # SECTION 3: PROCESS INVOCATION (--pid)
 # ───────────────────────────────────────────────────────────────────────────

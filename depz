@@ -191,6 +191,16 @@ TOTAL_REQ=$(collect_deps | wc -l)
 MISS_N=$(printf '%s\n' "${MISSING[@]:-}" | grep -c . || true)
 info "suite probes for $TOTAL_REQ optional helpers; $MISS_N are missing"
 
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the report's own headline numbers.
+# pg_kpi is a no-op unless this run is paged; --json/--fix stay untouched.
+# --------------------------------------------------------------------------
+pg_kpi "🧰" "probed" "$TOTAL_REQ" -1
+pg_kpi "❌" "missing" "$MISS_N" -1
+pg_kpi "📦" "apt-installable" "${#UNIQ_PKGS[@]}" -1
+pg_kpi "⏭️" "skipped" "${#SKIPPED[@]}" -1
+pg_kpi "🔧" "manual" "${#MANUAL[@]}" -1
+
 if (( MISS_N == 0 )); then
     ok "every optional helper the suite knows about is already installed"
 else

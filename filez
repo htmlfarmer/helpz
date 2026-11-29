@@ -149,7 +149,10 @@ echo
 
 # ---------- Phase 1: walk the tree ----------
 TMPDIR_RUN=$(mktemp -d 2>/dev/null || mktemp -d -t 'filez')
-trap 'rm -rf "$TMPDIR_RUN"' EXIT
+# Keep filez's own cleanup, but do NOT clobber lib/page.sh's EXIT trap: the
+# one-page view is drawn from that trap when this run is paged (pg_finish is
+# a no-op otherwise, and the exit status is preserved).
+trap 'rc=$?; rm -rf "$TMPDIR_RUN"; if declare -F pg_finish >/dev/null 2>&1; then pg_finish "$rc"; fi' EXIT
 INVENTORY="$TMPDIR_RUN/inventory.tsv"   # path<TAB>size<TAB>mode<TAB>uid:gid<TAB>type<TAB>mtime
 : > "$INVENTORY"
 
@@ -465,6 +468,22 @@ fi
 echo
 
 # ---------- 8. Verdict ----------
+# ONE-PAGE KPIs (lib/page.sh) — the size, the biggest folder and the score
+# sections 1/4/7 just measured. pg_kpi is a no-op unless this run is paged,
+# so --json and the report files are untouched.
+_pz_top="" _pz_top_b=0
+if [[ -s "$BY_TOPDIR" ]]; then
+    IFS=$'\t' read -r _pz_top_b _pz_top_n _pz_top < "$BY_TOPDIR"
+fi
+_pz_score=$SCORE
+if (( _pz_score < 0 )); then _pz_score=0; fi
+pg_kpi "💽" "size" "$(hr "$TOTAL_BYTES")" -1
+if [[ -n "$_pz_top" ]]; then
+    pg_kpi "📁" "biggest dir" "${_pz_top} $(hr "$_pz_top_b")" -1
+fi
+pg_kpi "📦" "files" "${TOTAL_FILES}f ${TOTAL_DIRS}d" -1
+pg_kpi "✅" "score" "${_pz_score}/100" "$((100 - _pz_score))"
+
 printf "${C_BOLD}  ── 8. VERDICT ──${C_RESET}\n"
 (( SCORE < 0 )) && SCORE=0
 if [[ $SCORE -ge 90 ]]; then

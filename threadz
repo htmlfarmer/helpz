@@ -626,6 +626,24 @@ if [[ -n "$FOCUS_PID" ]]; then
 fi
 
 # ───────────────────────────────────────────────────────────────────────────
+# ONE-PAGE KPIs (lib/page.sh) — sched/zombie numbers from the sections above.
+# pg_kpi is a no-op unless this run is paged: --all/--json stay identical.
+# ───────────────────────────────────────────────────────────────────────────
+if [[ "${zombie_count:-0}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "🧟" "zombies" "${zombie_count} procs" -1
+fi
+if [[ "${load1:-}" =~ ^[0-9.]+$ && "${nproc_n:-0}" =~ ^[0-9]+$ ]] && (( nproc_n > 0 )); then
+    # load is a decimal — hand the raw ratio to pg_kpi, never bash arithmetic
+    pg_kpi "📈" "load" "${load1} / ${nproc_n}" "$(awk -v l="$load1" -v c="$nproc_n" 'BEGIN{ printf "%.1f", (l * 100) / c }')"
+fi
+if [[ "${running:-0}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "🏃" "run queue" "${running} running" -1
+fi
+if [[ "${STATES[D]:-0}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "💤" "D-state" "${STATES[D]:-0} threads" -1
+fi
+
+# ───────────────────────────────────────────────────────────────────────────
 # VERDICT
 # ───────────────────────────────────────────────────────────────────────────
 emit_verdict

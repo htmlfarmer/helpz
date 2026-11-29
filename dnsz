@@ -169,6 +169,31 @@ if [[ $LOCAL_MODE -eq 1 ]]; then
     fi
     echo
 
+    # ONE-PAGE KPIs (lib/page.sh) — the posture this mode just audited:
+    # how many upstreams, is DNSSEC/DoT on, did the resolver hijack NXDOMAIN.
+    # pg_kpi is a no-op unless this run is paged, so --json stays untouched.
+    pg_kpi "🔎" "upstreams" "${NS_COUNT:-0}" -1
+    _pz_dnssec="?"; _pz_dot="?"
+    case "${DOT_STATUS:-}" in
+        *DNSSEC=yes*)                 _pz_dnssec="on" ;;
+        *DNSSEC=no*|*DNSSEC=unsupp*)  _pz_dnssec="off" ;;
+    esac
+    case "${DOT_STATUS:-}" in
+        *DNSOverTLS=yes*|*DNSOverTLS=opportunistic*) _pz_dot="on" ;;
+        *DNSOverTLS=no*|*-DNSOverTLS*)               _pz_dot="off" ;;
+    esac
+    if [[ -n "${DOT_STATUS:-}" ]]; then
+        pg_kpi "🛡️" "dnssec" "${_pz_dnssec}" -1
+        pg_kpi "🔐" "dot" "${_pz_dot}" -1
+    fi
+    if command -v dig >/dev/null 2>&1; then
+        if [[ -n "${NX_ANSWER:-}" ]]; then
+            pg_kpi "🚫" "nxdomain" "HIJACKED" 100
+        else
+            pg_kpi "🚫" "nxdomain" "clean" 0
+        fi
+    fi
+
     # Done
     printf "${C_BOLD}━━━ LOCAL DNS POSTURE COMPLETE ━━━${C_RESET}\n"
     # JSON mode must still produce an object on stdout, even though local

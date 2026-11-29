@@ -96,6 +96,7 @@ HELPEOF
       exit 0 ;;
     --ai)        AI_VERDICT=1 ;;
     --no-ai)     AI_VERDICT=0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -236,6 +237,8 @@ if [[ $HAVE_NVIDIA -eq 1 ]]; then
           HOTTEST_T="$temp"
           HOTTEST_NAME="GPU $idx ($name)"
         fi
+        # the loop's terminating read at EOF empties gpu_util — keep a copy
+        GPU_UTIL_PAGE="$gpu_util"
         TOTAL_VRAM_MB=$((TOTAL_VRAM_MB + vram_tot))
         # Warnings
         is_gt "$temp" 85 && warn "GPU $idx hot: ${temp}°C"
@@ -538,6 +541,25 @@ fi
 # SECTION 5: GPU headline box
 # ============================================================================
 section "GPU HEADLINE"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the four numbers a reader wants before any
+# prose. pg_kpi is a no-op unless this run is paged.
+# --------------------------------------------------------------------------
+pg_kpi "🎮" "gpus" "${GPU_COUNT:-0} · ${NVIDIA_COUNT:-0} NV" -1
+if (( ${TOTAL_VRAM_MB:-0} > 0 )); then
+  pg_kpi "🎞" "vram" "$(humansize "$((TOTAL_VRAM_MB * 1024 * 1024))")" -1
+fi
+if [[ -n "${HOTTEST_T:-}" && "${HOTTEST_T}" -gt 0 ]]; then
+  pg_kpi "🌡️" "peak" "${HOTTEST_T}°C" "${HOTTEST_T}"
+fi
+_gpu_u="${GPU_UTIL_PAGE:-}"; _gpu_u="${_gpu_u%\%}"
+if [[ "${_gpu_u}" =~ ^[0-9]+$ ]]; then
+  pg_kpi "⚡" "gpu util" "${_gpu_u}%" "${_gpu_u}"
+fi
+if [[ -n "${DRIVER:-}" ]]; then
+  pg_kpi "🕹" "driver" "${DRIVER}" -1
+fi
 
 if [[ $JSON_OUT -eq 0 ]]; then
   BOX_W=64

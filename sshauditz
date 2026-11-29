@@ -468,6 +468,16 @@ if [[ ${JSON_OUT:-0} -eq 0 ]]; then
         "FAIL|$_DBG_FAIL"
 fi
 
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — check tallies + key stats for the page.
+# pg_kpi is a no-op unless this run is paged; --json stays untouched.
+# --------------------------------------------------------------------------
+pg_kpi "✅" "checks pass" "$_DBG_PASS" -1
+pg_kpi "⚠️" "warnings" "$_DBG_WARN" -1
+pg_kpi "🚫" "failures" "$_DBG_FAIL" -1
+pg_kpi "🔑" "keys audited" "$TOTAL_KEYS_AUDITED" -1
+pg_kpi "🔐" "password auth" "${PASS_AUTH:-?}" -1
+
 # JSON fields
 if [[ "$JSON_OUT" -eq 1 ]]; then
     [[ -n "${_JSON_FD4:-}" ]] && exec 1>&4

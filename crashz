@@ -630,6 +630,22 @@ cmd_autopsy() {
         info "No flight-recorder log yet — the next freeze will be silent unless you arm it:"
         printf "    ${C_GREEN}./crashz watch 5${C_RESET}  ${C_DIM}— one line per 5s: PSI stalls, temp, load, new journal errors${C_RESET}\n"
     fi
+    # --------------------------------------------------------------------------
+    # ONE-PAGE KPIs (lib/page.sh) — evidence totals for the page.
+    # pg_kpi is a no-op unless this run is paged; --json stays untouched.
+    # --------------------------------------------------------------------------
+    local _cz_hits=0 _cz_key
+    for _cz_key in "${!EV_COUNT[@]}"; do
+        _cz_hits=$(( _cz_hits + ${EV_COUNT[$_cz_key]:-0} ))
+    done
+    pg_kpi "🔍" "evidence hits" "$_cz_hits" -1
+    pg_kpi "📊" "cause types" "${#EV_COUNT[@]}" -1
+    if [[ -n "${RANKED[0]:-}" ]]; then
+        pg_kpi "🥇" "top cause" "${RANKED[0]#*|}" -1
+    fi
+    if [[ -n "${EV_SAMPLE[KernelPanic]:-}" ]]; then
+        pg_kpi "🌋" "panics" "${EV_COUNT[KernelPanic]:-0}" -1
+    fi
     emit_json_summary
     finish
     emit_verdict

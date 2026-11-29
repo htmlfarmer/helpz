@@ -101,6 +101,7 @@ WARNING → INVESTIGATION COMMANDS
 
 HELPEOF
       exit 0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -533,6 +534,18 @@ printf "  ${C_BOLD}${C_MAGENTA}║${C_RESET}   %-$((BOX_W-3))s ${C_BOLD}${C_MAGE
 printf "  ${C_BOLD}${C_MAGENTA}║${C_RESET}   %-$((BOX_W-3))s ${C_BOLD}${C_MAGENTA}║${C_RESET}\n" "$H5"
 printf "  ${C_BOLD}${C_MAGENTA}║${C_RESET}%-${BOX_W}s  ${C_BOLD}${C_MAGENTA}║${C_RESET}\n" ""
 printf "  ${C_BOLD}${C_MAGENTA}%s${C_RESET}\n" "$BOT"
+
+# ONE-PAGE KPIs (lib/page.sh) — the headline box above, in grid form.
+# pg_kpi is a no-op unless this run is paged, so --all/--json stay untouched.
+_pz_buses="${H1##*:}"; _pz_buses="${_pz_buses// /}"
+_pz_hosts="${H5##*:}"; _pz_hosts="${_pz_hosts// /}"
+pg_kpi "🚌" "buses" "${_pz_buses:-?}" -1
+pg_kpi "🔌" "devices" "${TOTAL_DEVICES:-?}" -1
+pg_kpi "⚡" "fastest" "${FASTEST_SPEED_NAME:-?}" -1
+pg_kpi "💤" "suspended" "${SUSPENDED:-0} of ${TOTAL_PM:-?}" -1
+if [[ "${_pz_hosts:-}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "🖥️" "hosts" "${_pz_hosts}" -1
+fi
 
 # ============================================================================
 # SECTION 7b: SECURITY FLAGS (BadUSB / HID-injection / unauthorized storage)

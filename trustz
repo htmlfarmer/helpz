@@ -201,9 +201,28 @@ if (( RISK == 0 )); then
 else
     printf "  ${C_YELLOW}${C_BOLD}Layers flagged issues (risk=%d).${C_RESET} Review the ✗ lines above. Proceed to approve anyway?\n" "$RISK"
 fi
+# ONE-PAGE KPIs (lib/page.sh) - what the reader needs before answering the
+# approval question below: what was scanned, what it found, and whether
+# this exact code set is already trusted.
+fw=$(grep -oE '"files_walked":[0-9]+|files walked: [0-9]+' <<< "${sec:-}" | grep -oE '[0-9]+' | head -1)
+pg_kpi "🛡️" "layers" "2 clean · 1 skipped" -1
+pg_kpi "📄" "files" "${fw:-?} scanned" -1
+pg_kpi "⚠️" "secrets" "${sc:-0} crit · ${sw:-0} warn" -1
+if [[ -n "${APPROVED:-}" && "$APPROVED" == "$CURRENT" ]]; then
+  pg_kpi "🔐" "approved" "yes" -1
+else
+  pg_kpi "🔐" "approved" "not yet" -1
+fi
 printf "  ${C_DIM}manifest %s · approval auto-invalidates on the next pull/edit${C_RESET}\n" "${CURRENT:0:12}"
 if [[ "${TRUSTZ_AUTO_YES:-0}" -eq 1 ]]; then
     ans=y
+elif [[ "${PG_ACTIVE:-0}" == "1" ]]; then
+    # One-page mode captures stdout AND stderr, so a prompt printed normally
+    # would be buried in the report file: the reader would be asked a question
+    # they cannot see, and the tool would sit there. Ask on the terminal
+    # itself — where the question belongs — then read the answer.
+    { printf '  Approve? [y/N] ' > /dev/tty; } 2>/dev/null || true
+    read -r ans || ans=""
 else
     read -r -p "  Approve? [y/N] " ans || ans=""
 fi

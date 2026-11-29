@@ -693,6 +693,21 @@ if [[ -n "$EMERGENCY_OUT" && -f "$EMERGENCY_OUT" ]]; then
     exit 0
 fi
 
+# ─── One-page KPIs (lib/page.sh) ───────────────────────────────────────────
+# The numbers from the sections above, compressed. pg_kpi is a no-op unless
+# this run is paged — --json/--emergency and pipes are untouched.
+if (( public_count > 0 )); then
+    pg_kpi "🎯" "exposed" "${public_count} wildcard" -1
+fi
+pg_kpi "🤝" "established" "${established:-0} conn" -1
+pg_kpi "⚠️" "syn backlog" "${syn_recv:-0} syn-recv" -1
+if [[ "${dmesg_count:-0}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "🔥" "drops 5m" "${dmesg_count} events" -1
+fi
+if [[ "${ufw_rule_count:-}" =~ ^[0-9]+$ ]]; then
+    pg_kpi "🧱" "ufw rules" "${ufw_rule_count} loaded" -1
+fi
+
 # ─── Verdict (default audit mode) ──────────────────────────────────────────
 
 # Finalize and generate comparison report
