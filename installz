@@ -72,7 +72,7 @@ COMPLETION_SNIPPET='
 # helpz / *z suite completion — installed by installz
 _helpsuite_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}" dir="${HELPZ_SUITE_DIR:-}"
-    [[ -z "$dir" ]] && for dir in "$HOME/helpz" "$HOME/security"; do
+    [[ -z "$dir" ]] && for dir in "$HOME/helpz"; do
         [[ -x "$dir/helpz" ]] && break
     done
     [[ -d "$dir" ]] || return 0

@@ -231,7 +231,7 @@ write_completion() {
         printf '%s\n' "# helpz / *z suite completion — installed by setupz"
         printf '%s\n' "_helpsuite_complete() {"
         printf '%s\n' "    local cur=\"\${COMP_WORDS[COMP_CWORD]}\" dir=\"\${HELPZ_SUITE_DIR:-}\""
-        printf '%s\n' "    [[ -z \"\$dir\" ]] && for dir in \"\$HOME/helpz\" \"\$HOME/security\"; do"
+        printf '%s\n' "    [[ -z \"\$dir\" ]] && for dir in \"\$HOME/helpz\"; do"
         printf '%s\n' "        [[ -x \"\$dir/helpz\" ]] && break"
         printf '%s\n' "    done"
         printf '%s\n' "    [[ -d \"\$dir\" ]] || return 0"

@@ -467,9 +467,12 @@ path_strip_block() {
 # same tools — one is the working source, one the published clone — and
 # having them both callable means "cpuz" never fails depending on where you
 # started the shell.
+# ~/security was a second copy of the suite and is retired (2026-11): it is
+# deliberately NOT listed. An empty folder on PATH is harmless, but an OLD
+# copy sitting there would shadow the real tools with stale versions.
 path_suite_dirs() {
     local d
-    for d in "$SCRIPT_DIR" "$HOME/helpz" "$HOME/security"; do
+    for d in "$SCRIPT_DIR" "$HOME/helpz"; do
         [[ -n "$d" && -d "$d" ]] && printf '%s\n' "$d"
     done | awk '!seen[$0]++'
 }
@@ -493,7 +496,7 @@ path_install() {
         done < <(path_suite_dirs)
         printf '%s\n' "command_not_found_handle() {"
         printf '%s\n' "    local _cmd=\"\${1:-}\" _dir='' _c"
-        printf '%s\n' "    for _c in \"$SCRIPT_DIR\" \"\$HOME/helpz\" \"\$HOME/security\"; do"
+        printf '%s\n' "    for _c in \"$SCRIPT_DIR\" \"\$HOME/helpz\"; do"
         printf '%s\n' "        [ -n \"\$_c\" ] && [ -x \"\$_c/\$_cmd\" ] && { _dir=\"\$_c\"; break; }"
         printf '%s\n' "    done"
         printf '%s\n' "    [ -n \"\$_dir\" ] || return 127"
