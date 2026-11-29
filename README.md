@@ -72,7 +72,7 @@ export PATH="$PWD:$PATH"       # or: ln -s "$PWD" ~/.local/bin/ztools
 | `setupz` | One command to make the whole suite work from anywhere |
 | `sitemapz` | Standalone deep sitemap audit |
 | `slowz` | System slowness diagnostic tool |
-| `sniffz` | Locate the person on the other end of your call — or, with `--all`, every connection and where it lives |
+| `sniffz` | Locate the person on the other end of your call — or, with `--all`, every connection and where it lives; `--live` is a real sniffer: it watches live traffic, then looks up (rDNS + WHOIS + geo) everyone on it |
 | `soundz` | Audio stack diagnostic: cards, mixers, server routing, "why silent" |
 | `specz` | Full hardware specification report (memory details decoded from SPD, works without root) |
 | `speedz` | System Speed Consultant |
@@ -113,6 +113,10 @@ export PATH="$PWD:$PATH"       # or: ln -s "$PWD" ~/.local/bin/ztools
 - **`wifiz`** — Wi-Fi down? Adapter chipset/driver/firmware, link quality and
   security, rfkill state, per-channel neighbour congestion with a cleaner
   channel picked for you, and a fast gateway/DNS connectivity check.
+- **`sniffz --live`** — a real sniffer: it borrows tcpdump's own stream
+  (same line format, same BPF filters) and then does the part tcpdump never
+  does — reverse DNS, WHOIS and a geolocation for every address it saw, so
+  you end up with a table of *who* was all that talk and *where* they are.
 - **`chartz`** — text-mode charts for any data you pipe into it.
 - **`helpz`** — self-documenting: drop a new `*z` script in and it appears
   automatically (keep the `# name - desc` + `#   ./name ...` header style).

@@ -209,6 +209,18 @@ SCRIPT_USAGE[networkz]="./networkz"
 SCRIPT_EXAMPLES[networkz]="  ./networkz               # full network report\n  sudo ./networkz          # includes packet capture\n  ./networkz 2>&1 | grep LISTEN  # just listening ports"
 SCRIPT_OUTPUT[networkz]="Interface details, routing table, DNS config, listening ports, active connections, reachability tests"
 
+# ─── sniffz ─────────────────────────────────────────────────────────────
+SCRIPT_DESC[sniffz]="Network sniffer — locates the peer of a call, or with --live watches live traffic and then looks up everyone on it"
+SCRIPT_SUDO[sniffz]="optional (--live and --sniff need root for packet capture)"
+SCRIPT_NET[sniffz]="yes"
+SCRIPT_DEPS[sniffz]="ss, ip, curl, jq; optional: tcpdump, traceroute, mtr, whois, dig"
+SCRIPT_USAGE[sniffz]="./sniffz"
+SCRIPT_EXAMPLES[sniffz]="  ./sniffz                  # find the peer of the call you are on
+  sudo ./sniffz --live       # watch live traffic, then locate everyone on it
+  sudo ./sniffz --live 30 'port 443'   # 30s window, filtered
+  ./sniffz --all             # every connection on this box, each one located"
+SCRIPT_OUTPUT[sniffz]="Live packet stream, top talkers, reverse DNS, WHOIS and geolocation for every address seen"
+
 # ─── bootz ─────────────────────────────────────────────────────────────
 SCRIPT_DESC[bootz]="Boot diagnostic — boot errors, failed services, boot duration, firmware issues"
 SCRIPT_SUDO[bootz]="no"

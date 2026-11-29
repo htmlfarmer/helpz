@@ -62,13 +62,13 @@ declare -A PKG=(
   [dmidecode]=dmidecode [docker]=docker.io [edid-decode]=edid-decode
   [ethtool]=ethtool [faillock]=libpam-pwquality [figlet]=figlet [file]=file
   [find]=findutils [findmnt]=util-linux [fio]=fio [firewall-cmd]=firewalld
-  [free]=procps [git]=git [glxinfo]=mesa-utils [gzip]=gzip [host]=dnsutils
+  [dig]=dnsutils [free]=procps [git]=git [glxinfo]=mesa-utils [gzip]=gzip [host]=dnsutils
   [iostat]=sysstat [ip]=iproute2 [iperf3]=iperf3 [iptables]=iptables
   [iw]=iw [iwconfig]=wireless-tools [journalctl]=systemd [jq]=jq
   [ldd]=libc-bin [lsblk]=util-linux [lscpu]=util-linux [lsof]=lsof
   [lspci]=pciutils [lsusb]=usbutils [mokutil]=mokutil [mpstat]=sysstat
   [nc]=netcat-openbsd [ncat]=nmap [netstat]=net-tools [nft]=nftables
-  [nm]=network-manager [nmcli]=network-manager [nproc]=coreutils
+  [nm]=network-manager [nmcli]=network-manager [nproc]=coreutils [nslookup]=dnsutils
   [nvtop]=nvtop [objdump]=binutils [openssl]=openssl [pactl]=pulseaudio-utils
   [pg_isready]=postgresql-client [pg_lsclusters]=postgresql-client
   [pgrep]=procps [powerprofilesctl]=power-profiles-daemon [ps]=procps

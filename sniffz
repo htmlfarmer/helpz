@@ -3,12 +3,16 @@
 # shellcheck source=.helpz_log.sh
 . "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/.helpz_log.sh"
 # ============================================================================
-# sniffz — Locate the person on the other end of your call
+# sniffz — Find the peer on the other end of your call — or sniff live traffic and look up everyone on it
 #
 # Watches this machine's socket table for the flow that is carrying your
 # audio/video call, picks the peer out of the browser and system noise, then
 # traces the route to it and geolocates the far end. One command, no
 # packet-capture setup required — though it gets sharper with it.
+#
+# --live is the other half of the tool: a real sniffer that borrows
+# tcpdump's own stream and then does the part tcpdump never does — looks
+# every address it saw up (reverse DNS, WHOIS, geolocation).
 #
 # What it does:
 #   1. Discovery  — enumerates connected UDP sockets with ss(8); WebRTC/SRTP,
@@ -34,6 +38,12 @@
 #                    + connected UDP — your browser, downloads, chats, calls)
 #                    with city/state/country + network for each remote
 #                    address. One batched ip-api request covers them all.
+#   9. Live       — `--live` is the real sniffer: it borrows tcpdump's own
+#                    stream (same line format, same BPF filters, same -c/-w
+#                    flags) and then does the part tcpdump never does —
+#                    looks every address it saw up: reverse DNS, WHOIS and
+#                    a geolocation, so you end up with a table of WHO was
+#                    all that talk with and WHERE they are.
 #
 # Usage:
 #   ./sniffz
@@ -45,11 +55,19 @@
 #   ./sniffz --no-trace --no-geo
 #   ./sniffz --json
 #
+#   sudo ./sniffz --live              # 10s live capture, then locate everyone
+#   sudo ./sniffz --live 30           # 30-second window
+#   sudo ./sniffz --live 'port 443'   # any tcpdump BPF filter
+#   sudo ./sniffz --live --top        # no packet stream, just the summary
+#   sudo ./sniffz --live --pcap out.pcap
+#
 # Requires: ss (iproute2), traceroute or mtr, curl + jq (lib/enrich.sh).
-# Optional: tcpdump + root for --sniff, ip(8) for interface hints.
-# The only network call this tool makes on your behalf is one geolocation
-# lookup per remote address (ip-api.com; --all batches them into a single
-# request) — cached in ~/.cache/.
+# Optional: tcpdump + root for --sniff/--live, ip(8) for interface hints,
+#          whois for --live WHOIS, dig/getent for reverse DNS.
+# The only network calls this tool makes on your behalf are geolocation
+# lookups per remote address (ip-api.com; batched into a single request) and
+# reverse-DNS/WHOIS queries for the addresses --live found — all cached in
+# ~/.cache/.
 #
 # Exit codes: 0 peer found · 1 no peer/connections found · 2 missing tools ·
 #             64 usage error
@@ -82,6 +100,17 @@ MODE="heuristic"          # heuristic | capture | explicit
 MIN_SCORE=30              # heuristic mode: what counts as "probably a call"
 CAP_TIER=5                # capture mode: heuristic floor for a media flow
 SELECT_THRESHOLD=30
+
+# ---------- Live capture (--live) --------------------------------------------
+LIVE_MODE=0              # --live: the real sniffer
+LIVE_SECS=10             # how long to listen
+LIVE_TOP=0               # --top: skip the packet stream, print the summary only
+LIVE_COUNT=0             # -c N: stop after N packets (tcpdump semantics)
+DO_WHOIS=1               # --live: WHOIS every remote address
+DO_RDNS=1                # --live: reverse-DNS every remote address
+PCAP_OUT=""              # --pcap FILE: also save the capture
+BPF=""                   # tcpdump filter expression (any BPF syntax)
+SUDO=""                  # empty when we are already root
 
 # ---------- Selection results (emitted as JSON on every exit path) ----------
 SEL_IP=""; SEL_PORT=""; SEL_LIP=""; SEL_LPORT=""
@@ -123,6 +152,27 @@ while [[ $# -gt 0 ]]; do
         --all)       ALL_MODE=1; shift ;;
         --no-trace)  DO_TRACE=0; shift ;;
         --no-geo)    DO_GEO=0; shift ;;
+        --live)
+            LIVE_MODE=1
+            if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then LIVE_SECS="$2"; shift 2; else shift; fi ;;
+        --live=*)    LIVE_MODE=1; LIVE_SECS="${1#*=}"; shift ;;
+        --top)       LIVE_TOP=1; LIVE_MODE=1; shift ;;
+        --count|-c)
+            [[ $# -ge 2 ]] || { printf 'sniffz: --count needs a number\n' >&2; exit 64; }
+            LIVE_COUNT="$2"; shift 2 ;;
+        --count=*)   LIVE_COUNT="${1#*=}"; shift ;;
+        --pcap)
+            [[ $# -ge 2 ]] || { printf 'sniffz: --pcap needs a file name\n' >&2; exit 64; }
+            PCAP_OUT="$2"; shift 2 ;;
+        --pcap=*)    PCAP_OUT="${1#*=}"; shift ;;
+        --whois)     DO_WHOIS=1; shift ;;
+        --no-whois)  DO_WHOIS=0; shift ;;
+        --rdns)      DO_RDNS=1; shift ;;
+        --no-rdns)   DO_RDNS=0; shift ;;
+        --filter)
+            [[ $# -ge 2 ]] || { printf 'sniffz: --filter needs an expression\n' >&2; exit 64; }
+            BPF="$2"; shift 2 ;;
+        --filter=*)  BPF="${1#*=}"; shift ;;
         --json)
             JSON_OUT=1
             shift
@@ -137,16 +187,31 @@ while [[ $# -gt 0 ]]; do
         -h|--help)   show_help; exit 0 ;;
         --)          shift; break ;;
         -*)          printf 'sniffz: unknown option %s (try ./sniffz --help)\n' "$1" >&2; exit 64 ;;
-        *)           printf 'sniffz: unexpected argument %s (try ./sniffz --help)\n' "$1" >&2; exit 64 ;;
+        *)
+            # A bare argument is a tcpdump-style filter expression, exactly
+            # as it would be for tcpdump itself:  ./sniffz --live 'port 443'
+            BPF="${BPF:+${BPF} }$1"; shift ;;
     esac
 done
 
 init_colors
 
+# sudo is only used for the packet capture. It is never assumed: if sudo
+# would need a password we say so instead of hanging on a prompt.
+if (( LIVE_MODE == 1 )) && [[ "$(id -u)" -ne 0 ]]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        SUDO="sudo"
+    fi
+fi
+
 [[ "$WATCH_SECS" =~ ^[0-9]+$ ]] || WATCH_SECS=2
 [[ "$SNIFF_SECS" =~ ^[0-9]+$ ]] || SNIFF_SECS=0
 (( WATCH_SECS > 30 )) && WATCH_SECS=30
 (( SNIFF_SECS > 60 )) && SNIFF_SECS=60
+[[ "$LIVE_SECS" =~ ^[0-9]+$ ]] || LIVE_SECS=10
+(( LIVE_SECS < 1 )) && LIVE_SECS=1
+(( LIVE_SECS > 3600 )) && LIVE_SECS=3600
+[[ "$LIVE_COUNT" =~ ^[0-9]+$ ]] || LIVE_COUNT=0
 
 # ============================================================================
 # Address helpers
@@ -172,6 +237,9 @@ classify_ip() {
     case "${1-}" in
         127.*|0.*|255.*|22[4-9].*|23[0-9].*|24[0-3].*) printf 'local' ;;
         10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|169.254.*) printf 'private' ;;
+        # RFC 6598 shared address space (100.64.0.0/10): Tailscale, CGNAT.
+        # Not on the public internet, and no geolocation service can place it.
+        100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) printf 'private' ;;
         ::1|::) printf 'local' ;;
         fe80:*|FE80:*) printf 'private' ;;
         [fF][cCdD]*:*) printf 'private' ;;   # fc00::/7 ULA (tailscale, iot)
@@ -1059,6 +1127,7 @@ jstr() { printf '"%s"' "$(jesc "${1-}")"; }
 emit_json() {
     [[ "${JSON_OUT:-0}" -eq 1 ]] || return 0
     (( ALL_MODE == 1 )) && { emit_json_all; return 0; }
+    (( LIVE_MODE == 1 )) && { emit_json_live; return 0; }
     local out row
     local -a c
     out='{"tool":"sniffz"'
@@ -1132,6 +1201,67 @@ emit_json() {
     done
     out+=']}'
 
+    out=$(printf '%s' "$out" | tr -d '\000-\010\013\014\016-\037')
+    json_emit "$out"
+    return 0
+}
+
+# The --live shape of the --json output: one object with the capture
+# numbers, every talker, and everything the lookups found about them.
+emit_json_live() {
+    local out ip first
+    out='{"tool":"sniffz"'
+    out+=',"timestamp":'"$(jstr "$TIMESTAMP")"
+    out+=',"hostname":'"$(jstr "$HOSTNAME_SHORT")"
+    out+=',"mode":"live"'
+    out+=',"interface":'"$(jstr "$LIVE_IFACE")"
+    out+=',"duration_s":'$(jint "$LIVE_ELAPSED")
+    out+=',"filter":'"$(jstr "$BPF")"
+    out+=',"packets":'$(jint "$LIVE_PACKET_COUNT")
+    out+=',"bytes":'$(jint "$LIVE_TOTAL_BYTES")
+    out+=',"talkers":['
+    first=1
+    for ip in "${LIVE_PEER_IPS[@]}" "${LIVE_LAN_IPS[@]}"; do
+        [[ -n "$ip" ]] || continue
+        (( first )) || out+=','
+        first=0
+        out+='{"ip":'"$(jstr "$ip")"
+        if [[ "$(classify_ip "$ip")" == "public" ]]; then
+            out+=',"scope":"internet"'
+        else
+            out+=',"scope":"lan"'
+        fi
+        out+=',"packets":'$(jint "${LIVE_PKTS[$ip]}")
+        out+=',"bytes":'$(jint "${LIVE_BYTES[$ip]}")
+        out+=',"ports":'"$(jstr "${LIVE_PORTS[$ip]:-}")"
+        out+=',"protocols":'"$(jstr "${LIVE_PROTOS[$ip]:-}")"
+        out+=',"service":'"$(jstr "$(live_service_for "$ip")")"
+        out+=',"rdns":'"$(jstr "${RDNS[$ip]:-}")"
+        out+=',"city":'"$(jstr "${GEO_ALL_CITY[$ip]:-}")"
+        out+=',"region":'"$(jstr "${GEO_ALL_REGION[$ip]:-}")"
+        out+=',"country":'"$(jstr "${GEO_ALL_COUNTRY[$ip]:-}")"
+        out+=',"country_code":'"$(jstr "${GEO_ALL_CC[$ip]:-}")"
+        out+=',"org":'"$(jstr "${GEO_ALL_ORG[$ip]:-}")"
+        out+=',"network":'"$(jstr "${GEO_ALL_NET[$ip]:-}")"
+        out+=',"whois_org":'"$(jstr "${WHOIS_ORG[$ip]:-}")"
+        out+=',"whois_as":'"$(jstr "${WHOIS_AS[$ip]:-}")"
+        out+=',"whois_as_name":'"$(jstr "${WHOIS_ASNAME[$ip]:-}")"
+        out+=',"whois_country":'"$(jstr "${WHOIS_CTRY[$ip]:-}")"
+        out+=',"whois_block":'"$(jstr "${WHOIS_BLOCK[$ip]:-}")"
+        out+=',"whois_abuse":'"$(jstr "${WHOIS_ABUSE[$ip]:-}")"
+        out+='}'
+    done
+    out+=']'
+    out+=',"hints":['
+    first=1
+    local h
+    for h in "${HINTS[@]:-}"; do
+        [[ -n "$h" ]] || continue
+        (( first )) || out+=','
+        first=0
+        out+=$(jstr "$h")
+    done
+    out+=']}'
     out=$(printf '%s' "$out" | tr -d '\000-\010\013\014\016-\037')
     json_emit "$out"
     return 0
@@ -1299,9 +1429,679 @@ report_hints() {
 }
 
 # ============================================================================
+# --live mode — a real sniffer: watch the wire, then find out who was on it
+# ----------------------------------------------------------------------------
+# tcpdump is very good at showing you packets and very bad at answering the
+# only question that matters afterwards: who was all that, and where are they?
+# So --live borrows tcpdump's own stream — same line format, same BPF
+# filters, same -c/-w flags — keeps every address it saw, and then spends
+# the second half of the run looking each one up:
+#
+#   reverse DNS   who.example.net          (dig -x, else nslookup, else getent)
+#   WHOIS         OrgName / OriginAS / country / allocated block / abuse
+#   geolocation   city, region, country, network (one batched ip-api request)
+#
+# The WHOIS and DNS lookups run in parallel and are cached, so a second run
+# over the same traffic costs nothing.
+# ============================================================================
+
+# ---- live state ------------------------------------------------------------
+declare -A LIVE_PKTS=()      # remote ip    → packets
+declare -A LIVE_BYTES=()     # remote ip    → payload bytes
+declare -A LIVE_PORTS=()     # remote ip    → "443, 80"
+declare -A LIVE_PROTOS=()    # remote ip    → "tcp, udp"
+declare -A LIVE_FLOW=()      # "ip:port"    → packets
+declare -A LOCAL_IPS=()      # this machine's own addresses
+declare -A RDNS=()           # ip → reverse DNS name
+declare -A WHOIS_ORG=()      # ip → organisation
+declare -A WHOIS_AS=()       # ip → AS number
+declare -A WHOIS_ASNAME=()   # ip → AS description
+declare -A WHOIS_CTRY=()     # ip → country
+declare -A WHOIS_BLOCK=()    # ip → allocated block / netname
+declare -A WHOIS_ABUSE=()    # ip → abuse contact
+declare -a LIVE_PEER_IPS=()  # public addresses, busiest first
+declare -a LIVE_LAN_IPS=()   # LAN/private addresses, busiest first
+LIVE_PACKET_COUNT=0
+LIVE_TOTAL_BYTES=0
+LIVE_IFACE=""
+LIVE_ELAPSED=0
+LIVE_START_EPOCH=0
+LIVE_RAW_LINES=0
+LIVE_CAPTURE_ERR=""
+
+# The tcpdump line parser. tcpdump's own text is the input on purpose: that
+# is what makes --live interchangeable with tcpdump — same filters, same
+# output — with a lookup table bolted onto the end.
+#
+# Output, one TSV per packet:
+#   P <ts> <proto> <src-ip> <src-port> <dst-ip> <dst-port> <bytes> <kind> <flags> <detail>
+#   R <raw line>          (ARP, and anything that is not IP/IPv6)
+#
+# The endpoint split is the fiddly part. tcpdump prints "ip.port" with no
+# bracket and no separator of its own, so a bare IPv4 address ("8.8.8.8")
+# looks exactly like an address with a port ("8.8.8.8" + ".8"). The rules
+# that actually work:
+#   - five dotted groups  → four are the address, the last is the port
+#   - four dotted groups   → an address with no port
+#   - an IPv6 address never contains a dot, so a dot in one means a port
+#   - ::ffff:1.2.3.4 is IPv4 wearing an IPv6 hat — unwrap it first
+LIVE_AWK='BEGIN { SEP = sprintf("%c", 9) }
+# Split a tcpdump endpoint into EP_IP and EP_PORT.
+# Output goes through globals on purpose: awk only treats the arguments
+# beyond the ones the caller actually supplied as outputs, and a caller
+# that supplies every declared parameter gets locals, not answers.
+function split_ep(s) {
+    EP_IP = s
+    EP_PORT = "0"
+    if (substr(s, 1, 7) == "::ffff:") s = substr(s, 8)
+    n = split(s, EA, "[.]")
+    if (n == 5) {
+        EP_IP = EA[1] "." EA[2] "." EA[3] "." EA[4]
+        EP_PORT = EA[5]
+    } else if (n == 4) {
+        EP_IP = s
+    } else if (index(s, ".") > 0 && index(s, ":") > 0) {
+        n = split(s, EA, "[.]")
+        EP_IP = EA[1]; EP_PORT = EA[2]
+    }
+    if (EP_PORT == "") EP_PORT = "0"
+}
+{
+    ts = $1
+    proto = $2
+    if (proto != "IP" && proto != "IP6") { print ("R" SEP $0); next }
+    if (NF < 6) { print ("R" SEP $0); next }
+    src = $3
+    dst = $5
+    sub(/:$/, "", dst)
+    split_ep(src); sip = EP_IP; sport = EP_PORT
+    split_ep(dst); dip = EP_IP; dport = EP_PORT
+    bytes = 0
+    for (i = 1; i <= NF; i++) if ($i == "length") bytes = $(i + 1)
+    if (bytes == "") bytes = 0
+    detail = ""
+    for (i = 6; i <= NF; i++) detail = detail (i > 6 ? " " : "") $i
+    flags = "-"
+    fp = index($0, "Flags [")
+    if (fp > 0) {
+        rest = substr($0, fp + 7)
+        ep = index(rest, "]")
+        if (ep > 0) flags = substr(rest, 1, ep - 1)
+    }
+    kind = "other"
+    if (flags != "-") kind = "tcp"
+    else if (detail ~ /^UDP/) kind = "udp"
+    else if (index(detail, "[0q]") > 0) kind = "udp"
+    else if (detail ~ /^ICMP/) kind = "icmp"
+    # A truncated UDP payload is printed by tcpdump as "0 [0q] (n)": the byte
+    # count is in the brackets there, not after the word "length".
+    if (bytes == 0 && kind == "udp") {
+        op = index($0, "(")
+        if (op > 0) {
+            inner = substr($0, op + 1)
+            sub(/[)].*$/, "", inner)
+            if (inner ~ /^[0-9]+$/) bytes = inner
+        }
+    }
+    if (detail == "") detail = "-"
+    print ("P" SEP ts SEP proto SEP sip SEP sport SEP dip SEP dport SEP bytes SEP kind SEP flags SEP detail)
+}
+'
+
+# ---- output plumbing -------------------------------------------------------
+# In JSON mode the human report belongs on stderr and stdout carries the
+# JSON object, so the packet stream goes to stderr with everything else.
+live_stream() {
+    if [[ "${JSON_OUT:-0}" -eq 1 ]]; then printf "$@" >&2; else printf "$@"; fi
+}
+
+# live_fmt_ep <ip> <port> → "1.2.3.4.443" / "1.2.3.4" / "2001:db8::1.443"
+live_fmt_ep() {
+    local ip="$1" port="$2"
+    if [[ -z "$port" || "$port" == "0" ]]; then printf '%s' "$ip"
+    else printf '%s.%s' "$ip" "$port"; fi
+}
+
+# ---- this machine's own addresses -------------------------------------------
+live_local_addrs() {
+    LOCAL_IPS=()
+    local a
+    while IFS= read -r a; do
+        [[ -n "$a" ]] || continue
+        a="${a%%%*}"                  # drop the %iface zone id
+        LOCAL_IPS["$a"]=1
+    done < <(ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+    LOCAL_IPS["127.0.0.1"]=1
+    LOCAL_IPS["::1"]=1
+    return 0
+}
+
+live_is_local() { [[ -n "${LOCAL_IPS[${1:-}]:-}" ]]; }
+
+# ---- accounting -------------------------------------------------------------
+# One packet, both directions: whichever end is not us is the far end.
+live_account() {
+    local sip="$1" sport="$2" dip="$3" dport="$4" bytes="$5" pkind="$6"
+    local slocal=0 dlocal=0
+    live_is_local "$sip" && slocal=1
+    live_is_local "$dip" && dlocal=1
+    if (( slocal == 1 && dlocal == 0 )); then
+        live_account_one "$dip" "$dport" "$bytes" "$pkind"
+    elif (( dlocal == 1 && slocal == 0 )); then
+        live_account_one "$sip" "$sport" "$bytes" "$pkind"
+    elif (( slocal == 1 && dlocal == 1 )); then
+        :                             # traffic to ourselves — nobody to find
+    else
+        # Neither end is ours (a bridge, or somebody else's traffic on the
+        # wire): both ends are somebody, so both get counted.
+        live_account_one "$sip" "$sport" "$bytes" "$pkind"
+        live_account_one "$dip" "$dport" "$bytes" "$pkind"
+    fi
+    return 0
+}
+
+live_account_one() {
+    local ip="$1" port="$2" bytes="$3" pkind="$4"
+    [[ -n "$ip" ]] || return 0
+    live_is_local "$ip" && return 0        # our own address is not a peer
+    LIVE_PKTS[$ip]=$(( ${LIVE_PKTS[$ip]:-0} + 1 ))
+    LIVE_BYTES[$ip]=$(( ${LIVE_BYTES[$ip]:-0} + bytes ))
+    case ", ${LIVE_PROTOS[$ip]:-}, " in
+        *", $pkind, "*) ;;
+        *) LIVE_PROTOS[$ip]="${LIVE_PROTOS[$ip]:+${LIVE_PROTOS[$ip]}, }$pkind" ;;
+    esac
+    if [[ -n "$port" && "$port" != "0" ]]; then
+        case ", ${LIVE_PORTS[$ip]:-}, " in
+            *", $port, "*) ;;
+            *) LIVE_PORTS[$ip]="${LIVE_PORTS[$ip]:+${LIVE_PORTS[$ip]}, }$port" ;;
+        esac
+        local fkey="$ip:$port"
+        LIVE_FLOW[$fkey]=$(( ${LIVE_FLOW[$fkey]:-0} + 1 ))
+    fi
+    return 0
+}
+
+# The public addresses, busiest first.
+# The peers, split into two lists: the public ones (worth looking up)
+# and the LAN ones (your router, your NAS, your printer — no internet, no
+# geolocation, but still worth naming).
+live_build_peers() {
+    LIVE_PEER_IPS=()
+    LIVE_LAN_IPS=()
+    local ip
+    local -a pub_rows=() lan_rows=()
+    for ip in "${!LIVE_PKTS[@]}"; do
+        if [[ "$(classify_ip "$ip")" == "public" ]]; then
+            pub_rows+=("$(printf '%d %s' "${LIVE_PKTS[$ip]}" "$ip")")
+        else
+            lan_rows+=("$(printf '%d %s' "${LIVE_PKTS[$ip]}" "$ip")")
+        fi
+    done
+    local _n sorted
+    if (( ${#pub_rows[@]} > 0 )); then
+        sorted=$(printf '%s\n' "${pub_rows[@]}" | sort -k1,1nr -k2,2)
+        while read -r _n ip; do
+            [[ -n "$ip" ]] && LIVE_PEER_IPS+=("$ip")
+        done <<< "$sorted"
+    fi
+    if (( ${#lan_rows[@]} > 0 )); then
+        sorted=$(printf '%s\n' "${lan_rows[@]}" | sort -k1,1nr -k2,2)
+        while read -r _n ip; do
+            [[ -n "$ip" ]] && LIVE_LAN_IPS+=("$ip")
+        done <<< "$sorted"
+    fi
+    return 0
+}
+
+# ---- the stream ------------------------------------------------------------
+# tcpdump-style line, house-styled: our own side dim, the far side bright.
+live_print_packet() {
+    local ts="$1" proto="$2" sip="$3" sport="$4" dip="$5" dport="$6"
+    local bytes="$7" pkind="$8" flags="$9" detail="${10}"
+    local pcolor="$C_CYAN"
+    case "$proto" in
+        ARP*) pcolor="$C_YELLOW" ;;
+    esac
+    local src_ep dst_ep scolor dcolor
+    src_ep="$(live_fmt_ep "$sip" "$sport")"
+    dst_ep="$(live_fmt_ep "$dip" "$dport")"
+    scolor="$C_DIM"; dcolor="$C_RESET"
+    if live_is_local "$sip"; then dcolor="$C_BOLD$C_CYAN"
+    else                          scolor="$C_BOLD$C_CYAN"; dcolor="$C_DIM"; fi
+    live_stream "  ${C_DIM}%s${C_RESET} %s%-4s%s %s%s%s > %s%s%s: %s\n" \
+        "$ts" "$pcolor" "$proto" "$C_RESET" \
+        "$scolor" "$src_ep" "$C_RESET" \
+        "$dcolor" "$dst_ep" "$C_RESET" "$detail"
+}
+
+live_print_raw() {
+    local line="$1"
+    live_stream "  ${C_DIM}%s${C_RESET}\n" "$line"
+}
+
+# Read the parsed stream, print it, and account for it. The loop runs in this
+# shell (not a subshell) so the counters survive it.
+live_consume_stream() {
+    local -a f
+    while IFS=$'\t' read -r -a f; do
+        [[ ${#f[@]} -ge 1 ]] || continue
+        if [[ "${f[0]}" == "R" ]]; then
+            LIVE_RAW_LINES=$(( LIVE_RAW_LINES + 1 ))
+            (( LIVE_TOP == 1 )) || live_print_raw "${f[1]:-}"
+            continue
+        fi
+        [[ ${#f[@]} -ge 11 ]] || continue
+        LIVE_PACKET_COUNT=$(( LIVE_PACKET_COUNT + 1 ))
+        LIVE_TOTAL_BYTES=$(( LIVE_TOTAL_BYTES + ${f[7]:-0} ))
+        live_account "${f[3]}" "${f[4]}" "${f[5]}" "${f[6]}" "${f[7]}" "${f[8]}"
+        if (( LIVE_TOP == 0 )); then
+            live_print_packet "${f[1]}" "${f[2]}" "${f[3]}" "${f[4]}" "${f[5]}" \
+                             "${f[6]}" "${f[7]}" "${f[8]}" "${f[9]}" "${f[10]}"
+        fi
+    done
+    return 0
+}
+
+# ---- the capture -----------------------------------------------------------
+live_tcpdump_has_print() { tcpdump --help 2>&1 | grep -q -- '--print'; }
+
+# Run tcpdump for the window and feed the parser.
+live_run_capture() {
+    local secs="$1"
+    local -a cmd=(tcpdump -i "$LIVE_IFACE" -nn -l -s 0)
+    local replay=0
+    if [[ -n "$PCAP_OUT" ]]; then
+        if live_tcpdump_has_print; then
+            cmd+=(-w "$PCAP_OUT" --print)
+        else
+            # No --print (older tcpdump): capture to the file, then replay it
+            # as the live stream. Same packets, same order, one beat later.
+            cmd+=(-w "$PCAP_OUT")
+            replay=1
+        fi
+    fi
+    (( LIVE_COUNT > 0 )) && cmd+=(-c "$LIVE_COUNT")
+    [[ -n "$BPF" ]] && cmd+=("$BPF")
+
+    # tcpdump's own complaints are worth keeping: "no permission on this
+    # device" and "that interface does not exist" are the two ways this
+    # normally fails, and both are on stderr where nobody is looking.
+    local errfile
+    errfile=$(mktemp 2>/dev/null) || errfile=""
+
+    if (( replay == 1 )); then
+        "$SUDO" timeout $(( secs + 3 )) "${cmd[@]}" >/dev/null 2>"$errfile"
+        live_consume_stream < <(
+            "$SUDO" timeout 60 tcpdump -nn -l -r "$PCAP_OUT" 2>/dev/null | awk "$LIVE_AWK" )
+    else
+        live_consume_stream < <(
+            "$SUDO" timeout $(( secs + 3 )) "${cmd[@]}" 2>"$errfile" | awk "$LIVE_AWK" )
+    fi
+
+    if [[ -n "$errfile" ]]; then
+        # tcpdump prints "N packets captured" on the way out — that is not an
+        # error, so only the lines that look like complaints are kept.
+        LIVE_CAPTURE_ERR=$(grep -viE 'packets? (captured|received|dropped|filtered)|^tcpdump: listening|^$' "$errfile" 2>/dev/null | head -3)
+        rm -f "$errfile" 2>/dev/null
+    fi
+    return 0
+}
+
+# ============================================================================
+# Lookups — who was that, and where are they?
+# ----------------------------------------------------------------------------
+# Reverse DNS, WHOIS and geolocation for every public address the capture
+# saw. DNS and WHOIS go out in parallel (one lookup per address, all of them
+# at once) because a serial loop over twenty addresses takes twenty times as
+# long as it needs to.
+# ============================================================================
+
+# ---- reverse DNS ------------------------------------------------------------
+live_rdns_one() {
+    local ip="$1" out=""
+    if command -v dig >/dev/null 2>&1; then
+        out=$(timeout 6 dig -x "$ip" +short +time=2 +tries=1 2>/dev/null | head -1)
+    fi
+    if [[ -z "$out" ]] && command -v nslookup >/dev/null 2>&1; then
+        out=$(timeout 6 nslookup "$ip" 2>/dev/null | awk '/^Name:/{print $2; exit}')
+    fi
+    if [[ -z "$out" ]]; then
+        out=$(timeout 6 getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')
+    fi
+    [[ "$out" == "$ip" ]] && out=""       # a PTR pointing at itself is no PTR
+    out="${out%.}"                        # the root dot is noise
+    printf '%s' "$out"
+}
+
+live_rdns_fetch() {
+    local -a ips=("$@")
+    (( ${#ips[@]} == 0 )) && return 0
+    local dir ip out
+    dir=$(mktemp -d 2>/dev/null) || return 0
+    for ip in "${ips[@]}"; do
+        ( live_rdns_one "$ip" > "$dir/$ip" 2>/dev/null ) &
+    done
+    wait
+    for ip in "${ips[@]}"; do
+        out=$(cat "$dir/$ip" 2>/dev/null)
+        [[ -n "$out" ]] && RDNS[$ip]="$out"
+    done
+    rm -rf "$dir" 2>/dev/null
+    return 0
+}
+
+# ---- WHOIS ------------------------------------------------------------------
+# The field names differ per registry (ARIN says NetRange/OrgName, RIPE says
+# inetnum/netname, APNIC says origin/Organization), so every field is tried
+# under all of its names and the first hit wins.
+live_whois_parse() {
+    local ip="$1" w="$2"
+    [[ -n "$w" ]] || return 0
+    local org as asname ctry block abuse
+    # OrgName first: ARIN's OrgName is the clean name, while its
+    # Organization line carries a registry handle in brackets ("R-GOGL").
+    org=$(printf '%s\n' "$w" | grep -iE '^[[:space:]]*(OrgName|org-name)[[:space:]]*:' \
+          | head -1 | sed -E 's/^[^:]+:[[:space:]]*//; s/[[:space:]]+$//')
+    [[ -z "$org" ]] && org=$(printf '%s\n' "$w" \
+          | grep -iE '^[[:space:]]*(Organization|owner)[[:space:]]*:' \
+          | head -1 | sed -E 's/^[^:]+:[[:space:]]*//; s/[[:space:]]+$//')
+    [[ -z "$org" ]] && org=$(printf '%s\n' "$w" \
+          | grep -iE '^[[:space:]]*(descr|netname)[[:space:]]*:' \
+          | head -1 | sed -E 's/^[^:]+:[[:space:]]*//; s/[[:space:]]+$//')
+    as=$(printf '%s\n' "$w" \
+         | grep -oiE '(OriginAS|origin|aut-num)[[:space:]]*:[[:space:]]*AS[0-9]+' \
+         | head -1 | grep -oE 'AS[0-9]+')
+    asname=$(printf '%s\n' "$w" | grep -iE '^[[:space:]]*(as-name|ASName)[[:space:]]*:' \
+             | head -1 | sed -E 's/^[^:]+:[[:space:]]*//; s/[[:space:]]+$//')
+    ctry=$(printf '%s\n' "$w" | grep -iE '^[[:space:]]*(Country)[[:space:]]*:' \
+           | head -1 | sed -E 's/^[^:]+:[[:space:]]*//; s/[[:space:]]+$//')
+    block=$(printf '%s\n' "$w" \
+            | grep -iE '^[[:space:]]*(inetnum|inet6num|route|route6|CIDR|NetRange|NetName|Customer|Prefix)[[:space:]]*:' \
+            | head -3 | sed -E 's/^[^:]+:[[:space:]]*//; s/[[:space:]]+$//' | tr '\n' ' ')
+    abuse=$(printf '%s\n' "$w" | grep -iE '^[[:space:]]*(abuse-mailbox|OrgAbuseEmail|abuse-c)[[:space:]]*:' \
+            | head -1 | sed -E 's/^[^:]+:[[:space:]]*//; s/[[:space:]]+$//')
+    [[ -n "$org"    ]] && WHOIS_ORG[$ip]="$org"
+    [[ -n "$as"     ]] && WHOIS_AS[$ip]="$as"
+    [[ -n "$asname" ]] && WHOIS_ASNAME[$ip]="$asname"
+    [[ -n "$ctry"   ]] && WHOIS_CTRY[$ip]="$ctry"
+    [[ -n "$block"  ]] && WHOIS_BLOCK[$ip]="$block"
+    [[ -n "$abuse"  ]] && WHOIS_ABUSE[$ip]="$abuse"
+    return 0
+}
+
+live_whois_fetch() {
+    local -a ips=("$@")
+    (( ${#ips[@]} == 0 )) && return 0
+    command -v whois >/dev/null 2>&1 || return 0
+    local dir ip
+    dir=$(mktemp -d 2>/dev/null) || return 0
+    for ip in "${ips[@]}"; do
+        ( timeout 12 whois "$ip" 2>/dev/null > "$dir/$ip" ) &
+    done
+    wait
+    for ip in "${ips[@]}"; do
+        live_whois_parse "$ip" "$(cat "$dir/$ip" 2>/dev/null)"
+    done
+    rm -rf "$dir" 2>/dev/null
+    return 0
+}
+
+# ---- the whole enrichment pass ---------------------------------------------
+live_enrich() {
+    local -a ips=("${LIVE_PEER_IPS[@]}")
+    (( ${#ips[@]} == 0 )) && return 0
+    if (( DO_RDNS == 1 )); then
+        live_rdns_fetch "${ips[@]}"
+    fi
+    if (( DO_GEO == 1 )); then
+        # geo_batch / geo_finalize are the same machinery --all uses: one
+        # batched ip-api request for every address, cached on disk.
+        ALL_PUBLIC_IPS=("${ips[@]}")
+        geo_batch "${ips[@]}" || true
+        geo_finalize || true
+    fi
+    if (( DO_WHOIS == 1 )); then
+        live_whois_fetch "${ips[@]}"
+    fi
+    return 0
+}
+
+# ============================================================================
+# Reports
+# ============================================================================
+
+# The service name for a peer, taken from its busiest port.
+live_service_for() {
+    local ip="$1" ports="${LIVE_PORTS[$ip]:-}" p proto
+    if [[ -z "$ports" ]]; then printf 'unknown'; return; fi
+    p="${ports%%,*}"
+    proto="${LIVE_PROTOS[$ip]:-}"
+    [[ "$proto" == *udp* ]] && proto="udp" || proto="tcp"
+    service_for "$proto" "$p"
+}
+
+live_report_summary() {
+    [[ "${JSON_OUT:-0}" -eq 1 ]] && return 0
+    section "CAPTURE SUMMARY"
+    kpi "interface"   "$LIVE_IFACE"
+    kpi "window"      "${LIVE_SECS}s (${LIVE_ELAPSED}s actual)"
+    kpi "filter"      "${BPF:-none}"
+    kpi "packets"     "$LIVE_PACKET_COUNT"
+    kpi "payload"     "$(humansize "$LIVE_TOTAL_BYTES")"
+    kpi "addresses"   "${#LIVE_PEER_IPS[@]} on the internet, ${#LIVE_LAN_IPS[@]} on the LAN"
+    [[ -n "$PCAP_OUT" ]] && kpi "pcap" "$PCAP_OUT"
+    if (( LIVE_PACKET_COUNT == 0 )); then
+        warnf "network_issue" "no packets were captured in ${LIVE_SECS}s" \
+              "the interface may be idle — try another one (--iface) or a longer window"
+    fi
+    return 0
+}
+
+live_report_talkers() {
+    [[ "${JSON_OUT:-0}" -eq 1 ]] && return 0
+    section "TOP TALKERS"
+    if (( ${#LIVE_PKTS[@]} == 0 )); then
+        info "nothing was on the wire during the window"
+        return 0
+    fi
+    local max=0 ip pkts bytes share svc protos ports color scope i=0
+    for ip in "${!LIVE_PKTS[@]}"; do
+        (( ${LIVE_PKTS[$ip]} > max )) && max=${LIVE_PKTS[$ip]}
+    done
+    table_begin "#" "REMOTE ADDRESS" "SCOPE" "SERVICE" "PROTO" "PKTS" "PAYLOAD" "SHARE" "PORTS"
+    for ip in "${LIVE_PEER_IPS[@]}" "${LIVE_LAN_IPS[@]}"; do
+        [[ -n "$ip" ]] || continue
+        i=$(( i + 1 ))
+        pkts="${LIVE_PKTS[$ip]}"
+        bytes="${LIVE_BYTES[$ip]}"
+        (( max > 0 )) && share=$(( pkts * 100 / max )) || share=0
+        ports="${LIVE_PORTS[$ip]:--}"
+        protos="${LIVE_PROTOS[$ip]:--}"
+        svc="$(live_service_for "$ip")"
+        color="$C_RESET"
+        (( share >= 50 )) && color="$C_YELLOW"
+        if [[ "$(classify_ip "$ip")" == "public" ]]; then
+            scope="internet"
+        else
+            scope="${C_DIM}LAN${C_RESET}"
+            color="$C_DIM"
+        fi
+        table_row "$i" "${color}${ip}${C_RESET}" "$scope" "$svc" "$protos" "$pkts" \
+                  "$(humansize "$bytes")" "$(bar "$share" 12)" "$ports"
+    done
+    table_end
+    (( ${#LIVE_LAN_IPS[@]} > 0 )) && \
+        info "${#LIVE_LAN_IPS[@]} LAN address(es) in there too — LAN traffic never leaves the building"
+    return 0
+}
+
+live_report_peers() {
+    [[ "${JSON_OUT:-0}" -eq 1 ]] && return 0
+    section "WHERE THEY ARE"
+    if (( ${#LIVE_PEER_IPS[@]} == 0 )); then
+        info "no public addresses were seen — only local traffic"
+        return 0
+    fi
+    table_begin "#" "ADDRESS" "rDNS" "NETWORK / ASN" "COUNTRY" "CITY" "PKTS"
+    local i=0 ip loc net ctry city rdns pkts color
+    for ip in "${LIVE_PEER_IPS[@]}"; do
+        i=$(( i + 1 ))
+        pkts="${LIVE_PKTS[$ip]}"
+        loc="${GEO_ALL_STR[$ip]:-}";     loc="${loc:-—}"
+        net="${GEO_ALL_NET[$ip]:-}";     net="${net:-—}"
+        ctry="${GEO_ALL_COUNTRY[$ip]:-}"; ctry="${ctry:-—}"
+        city="${GEO_ALL_CITY[$ip]:-}";    city="${city:-—}"
+        rdns="${RDNS[$ip]:-}";            rdns="${rdns:-—}"
+        color="$C_GREEN"
+        [[ "$loc" == "—" || "$loc" == "lookup failed" || "$loc" == "unknown" ]] && color="$C_YELLOW"
+        table_row "$i" "$ip" "$rdns" "${color}$(trunc "$net" 34)${C_RESET}" \
+                  "$ctry" "$city" "$pkts"
+    done
+    table_end
+    if (( DO_GEO == 0 )); then
+        info "geolocation was off (--no-geo) — only reverse DNS and WHOIS were used"
+    elif (( ALL_GEO_MISSES > 0 )); then
+        info "${ALL_GEO_MISSES} address(es) could not be located — offline, or past ip-api's rate limit"
+    fi
+    return 0
+}
+
+live_report_whois() {
+    [[ "${JSON_OUT:-0}" -eq 1 ]] && return 0
+    (( DO_WHOIS == 1 )) || return 0
+    section "WHOIS — WHO OWNS THE ADDRESS"
+    if ! command -v whois >/dev/null 2>&1; then
+        info "whois is not installed — install it: sudo apt install whois"
+        return 0
+    fi
+    local i=0 ip found=0 org as asname ctry block abuse
+    table_begin "#" "ADDRESS" "ORGANISATION" "ASN" "AS NAME" "NETNAME / BLOCK" "COUNTRY"
+    for ip in "${LIVE_PEER_IPS[@]}"; do
+        org="${WHOIS_ORG[$ip]:-}";       org="${org:-—}"
+        as="${WHOIS_AS[$ip]:-}";         as="${as:-—}"
+        asname="${WHOIS_ASNAME[$ip]:-}"; asname="${asname:-—}"
+        ctry="${WHOIS_CTRY[$ip]:-}";     ctry="${ctry:-—}"
+        block="${WHOIS_BLOCK[$ip]:-}";    block="${block:-—}"
+        if [[ "$org" != "—" || "$as" != "—" ]]; then
+            i=$(( i + 1 ))
+            found=1
+            table_row "$i" "$ip" "$(trunc "$org" 26)" "$as" "$(trunc "$asname" 22)" \
+                      "$(trunc "$block" 30)" "$ctry"
+        fi
+    done
+    table_end
+    (( found == 0 )) && info "no WHOIS records came back for these addresses"
+    for ip in "${LIVE_PEER_IPS[@]}"; do
+        [[ -n "${WHOIS_ABUSE[$ip]:-}" ]] && info "abuse contact for $ip: ${WHOIS_ABUSE[$ip]}"
+    done
+    return 0
+}
+
+live_report_hints() {
+    [[ "${JSON_OUT:-0}" -eq 1 ]] && return 0
+    (( ${#HINTS[@]} == 0 )) && return 0
+    section "READ THIS BEFORE YOU BELIEVE IT"
+    local h
+    for h in "${HINTS[@]}"; do
+        printf "  ${C_DIM}• %s${C_RESET}\n" "$h"
+    done
+    return 0
+}
+
+# ============================================================================
+# The --live run
+# ============================================================================
+run_live() {
+    # ---------- preconditions ----------
+    if ! command -v tcpdump >/dev/null 2>&1; then
+        critf "missing_tool" "tcpdump is not installed — --live needs it to watch the wire" \
+              "install it: sudo apt install tcpdump"
+        finish 2
+    fi
+    if [[ "$(id -u)" -ne 0 && -z "$SUDO" ]]; then
+        critf "insufficient_privileges" "packet capture needs root — rerun: sudo ./sniffz --live" \
+              "tcpdump reads raw sockets, so it needs privileges; 'sudo ./sniffz --live' is all it takes"
+        finish 2
+    fi
+
+    # ---------- interface ----------
+    LIVE_IFACE="${IFACE:-}"
+    [[ -n "$LIVE_IFACE" ]] || LIVE_IFACE="$(default_iface)"
+    [[ -n "$LIVE_IFACE" ]] || LIVE_IFACE="any"
+
+    # ---------- capture ----------
+    # Our own addresses have to be known BEFORE the first packet, or the
+    # machine talks to itself and every local address looks like a peer.
+    live_local_addrs
+
+    section "LIVE CAPTURE"
+    info "interface ${C_BOLD}${LIVE_IFACE}${C_RESET} · ${LIVE_SECS}s · filter: ${BPF:-none}"
+    (( LIVE_COUNT > 0 )) && info "stopping after ${LIVE_COUNT} packets"
+    [[ -n "$PCAP_OUT" ]] && info "also writing the capture to ${C_BOLD}${PCAP_OUT}${C_RESET}"
+
+    LIVE_START_EPOCH=$(date +%s)
+    live_run_capture "$LIVE_SECS"
+    LIVE_ELAPSED=$(( $(date +%s) - LIVE_START_EPOCH ))
+
+    live_build_peers
+    live_report_summary
+    live_report_talkers
+
+    # A capture that came up empty is almost always tcpdump telling us
+    # something. Say what it said instead of just "no packets".
+    if (( LIVE_PACKET_COUNT == 0 )) && [[ -n "$LIVE_CAPTURE_ERR" ]]; then
+        warnf "network_issue" "tcpdump could not capture on ${LIVE_IFACE}: ${LIVE_CAPTURE_ERR}" \
+              "check the interface name (--iface) and that the capture is allowed — 'ip -br addr' lists them"
+    fi
+
+    # ---------- look everybody up ----------
+    if (( ${#LIVE_PEER_IPS[@]} > 0 )); then
+        local what="reverse DNS"
+        (( DO_WHOIS == 1 )) && what="${what}, WHOIS"
+        (( DO_GEO == 1 ))   && what="${what}, geolocation"
+        info "looking up ${#LIVE_PEER_IPS[@]} address(es) — ${what}…"
+        live_enrich
+    fi
+    live_report_peers
+    live_report_whois
+
+    HINTS+=("A geolocation is the city of the SERVER (a CDN node, a datacentre, an ISP edge) — not where a person lives.")
+    HINTS+=("Reverse DNS and WHOIS say who owns the address; they never say who is sitting at it.")
+    HINTS+=("A single window is a sample: one quiet moment shows you a fraction of your traffic, not all of it.")
+    if (( LIVE_RAW_LINES > 0 )); then
+        HINTS+=("${LIVE_RAW_LINES} non-IP line(s) (ARP and friends) were on the wire too — they have no port to look up.")
+    fi
+    live_report_hints
+
+    suggest_tool whoisz   "deep WHOIS/RDAP registration record for any address above"
+    suggest_tool networkz "full network review of this host"
+    suggest_tool firewallz "what is allowed in and out of this machine"
+    emit_next_steps
+
+    if (( LIVE_PACKET_COUNT == 0 )); then
+        finish 1
+    fi
+    finish 0
+}
+
+# ============================================================================
 # Main
 # ============================================================================
 main() {
+    # A filter expression only means something to the live sniffer.
+    if [[ -n "$BPF" && "$LIVE_MODE" -ne 1 ]]; then
+        printf "sniffz: '%s' looks like a filter expression, and filters only make sense with --live\n" "$BPF" >&2
+        printf 'sniffz: try: sudo ./sniffz --live %s\n' "$BPF" >&2
+        exit 64
+    fi
+
+    # ---------- live capture (--live) -------------------------------------
+    # --live is self-contained: it does not need the socket table.
+    if (( LIVE_MODE == 1 )) && [[ -z "$PEER_IP" ]]; then
+        run_live
+        return 0
+    fi
+
     if ! command -v ss >/dev/null 2>&1; then
         critf "missing_tool" "ss (iproute2) is not installed — cannot enumerate sockets" \
               "install it: sudo apt install iproute2"
