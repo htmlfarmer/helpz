@@ -1,0 +1,1527 @@
+0 1 AMD
+0 2 AMI
+0 3 Fairchild
+0 4 Fujitsu
+0 5 GTE
+0 6 Harris
+0 7 Hitachi
+0 8 Inmos
+0 9 Intel
+0 10 I.T.T.
+0 11 Intersil
+0 12 Monolithic Memories
+0 13 Mostek
+0 14 Freescale
+0 15 National
+0 16 NEC
+0 17 RCA
+0 18 Raytheon
+0 19 Conexant (Rockwell)
+0 20 Seeq
+0 21 NXP
+0 22 Synertek
+0 23 Texas Instruments
+0 24 Kioxia Corporation
+0 25 Xicor
+0 26 Zilog
+0 27 Eurotechnique
+0 28 Mitsubishi
+0 29 Lucent (AT&T)
+0 30 Exel
+0 31 Atmel
+0 32 STMicroelectronics
+0 33 Lattice Semi.
+0 34 NCR
+0 35 Wafer Scale Integration
+0 36 IBM
+0 37 Tristar
+0 38 Visic
+0 39 Intl. CMOS Technology
+0 40 SSSI
+0 41 MicrochipTechnology
+0 42 Ricoh Ltd.
+0 43 VLSI
+0 44 Micron Technology
+0 45 SK Hynix
+0 46 OKI Semiconductor
+0 47 ACTEL
+0 48 Sharp
+0 49 Catalyst
+0 50 Panasonic
+0 51 IDT
+0 52 Cypress
+0 53 DEC
+0 54 LSI Logic
+0 55 Zarlink
+0 56 UTMC
+0 57 Thinking Machine
+0 58 Thomson CSF
+0 59 Integrated CMOS (Vertex)
+0 60 Honeywell
+0 61 Tektronix
+0 62 Oracle Corporation
+0 63 Silicon Storage Technology
+0 64 ProMos/Mosel Vitelic
+0 65 Infineon
+0 66 Macronix
+0 67 Xerox
+0 68 Plus Logic
+0 69 Western Digital Technologies
+0 70 Elan Circuit Tech.
+0 71 European Silicon Str.
+0 72 Apple Computer
+0 73 Xilinx
+0 74 Compaq
+0 75 Protocol Engines
+0 76 SCI
+0 77 Seiko Instruments
+0 78 Samsung
+0 79 I3 Design System
+0 80 Klic
+0 81 Crosspoint Solutions
+0 82 Alliance Memory Inc
+0 83 Tandem
+0 84 Hewlett-Packard
+0 85 Integrated Silicon Solutions
+0 86 Brooktree
+0 87 New Media
+0 88 MHS Electronic
+0 89 Performance Semi.
+0 90 Winbond Electronic
+0 91 Kawasaki Steel
+0 92 Bright Micro
+0 93 TECMAR
+0 94 Exar
+0 95 PCMCIA
+0 96 LG Semi
+0 97 Northern Telecom
+0 98 Sanyo
+0 99 Array Microsystems
+0 100 Crystal Semiconductor
+0 101 Analog Devices
+0 102 PMC-Sierra
+0 103 Asparix
+0 104 Convex Computer
+0 105 Quality Semiconductor
+0 106 Nimbus Technology
+0 107 Transwitch
+0 108 Micronas (ITT Intermetall)
+0 109 Cannon
+0 110 Altera
+0 111 NEXCOM
+0 112 QUALCOMM
+0 113 Sony
+0 114 Cray Research
+0 115 AMS(Austria Micro)
+0 116 Vitesse
+0 117 Aster Electronics
+0 118 Bay Networks (Synoptic)
+0 119 Zentrum or ZMD
+0 120 TRW
+0 121 Thesys
+0 122 Solbourne Computer
+0 123 Allied-Signal
+0 124 Dialog
+0 125 Media Vision
+0 126 Numonyx Corporation
+1 1 Cirrus Logic
+1 2 National Instruments
+1 3 ILC Data Device
+1 4 Alcatel Mietec
+1 5 Micro Linear
+1 6 Univ. of NC
+1 7 JTAG Technologies
+1 8 BAE Systems
+1 9 Nchip
+1 10 Galileo Tech
+1 11 Bestlink Systems
+1 12 Graychip
+1 13 GENNUM
+1 14 VideoLogic
+1 15 Robert Bosch
+1 16 Chip Express
+1 17 DATARAM
+1 18 United Microelec Corp.
+1 19 TCSI
+1 20 Smart Modular
+1 21 Hughes Aircraft
+1 22 Lanstar Semiconductor
+1 23 Qlogic
+1 24 Kingston
+1 25 Music Semi
+1 26 Ericsson Components
+1 27 SpaSE
+1 28 Eon Silicon Devices
+1 29 Integrated Silicon Solution (ISSI)
+1 30 DoD
+1 31 Integ. Memories Tech.
+1 32 Corollary Inc.
+1 33 Dallas Semiconductor
+1 34 Omnivision
+1 35 EIV(Switzerland)
+1 36 Novatel Wireless
+1 37 Zarlink
+1 38 Clearpoint
+1 39 Cabletron
+1 40 STEC
+1 41 Vanguard
+1 42 Hagiwara Sys-Com
+1 43 Vantis
+1 44 Celestica
+1 45 Century
+1 46 Hal Computers
+1 47 Rohm Company Ltd.
+1 48 Juniper Networks
+1 49 Libit Signal Processing
+1 50 Mushkin Enhanced Memory
+1 51 Tundra Semiconductor
+1 52 Adaptec Inc.
+1 53 LightSpeed Semi.
+1 54 ZSP Corp.
+1 55 AMIC Technology
+1 56 Adobe Systems
+1 57 Dynachip
+1 58 PNY Technologies Inc.
+1 59 Newport Digital
+1 60 MMC Networks
+1 61 T Square
+1 62 Seiko Epson
+1 63 Broadcom
+1 64 Viking Components
+1 65 V3 Semiconductor
+1 66 Flextronics
+1 67 Suwa Electronics
+1 68 Transmeta
+1 69 Micron CMS
+1 70 American Computer & Digital Components Inc
+1 71 Enhance 3000 Inc
+1 72 Tower Semiconductor
+1 73 CPU Design
+1 74 Price Point
+1 75 Maxim Integrated Product
+1 76 Tellabs
+1 77 Centaur Technology
+1 78 Unigen Corporation
+1 79 Transcend Information
+1 80 Memory Card Technology
+1 81 CKD Corporation Ltd.
+1 82 Capital Instruments, Inc.
+1 83 Aica Kogyo, Ltd.
+1 84 Linvex Technology
+1 85 MSC Vertriebs GmbH
+1 86 AKM Company, Ltd.
+1 87 Dynamem, Inc.
+1 88 NERA ASA
+1 89 GSI Technology
+1 90 Dane-Elec (C Memory)
+1 91 Acorn Computers
+1 92 Lara Technology
+1 93 Oak Technology, Inc.
+1 94 Itec Memory
+1 95 Tanisys Technology
+1 96 Truevision
+1 97 Wintec Industries
+1 98 Super PC Memory
+1 99 MGV Memory
+1 100 Galvantech
+1 101 Gadzoox Nteworks
+1 102 Multi Dimensional Cons.
+1 103 GateField
+1 104 Integrated Memory System
+1 105 Triscend
+1 106 XaQti
+1 107 Goldenram
+1 108 Clear Logic
+1 109 Cimaron Communications
+1 110 Nippon Steel Semi. Corp.
+1 111 Advantage Memory
+1 112 AMCC
+1 113 LeCroy
+1 114 Yamaha Corporation
+1 115 Digital Microwave
+1 116 NetLogic Microsystems
+1 117 MIMOS Semiconductor
+1 118 Advanced Fibre
+1 119 BF Goodrich Data.
+1 120 Epigram
+1 121 Acbel Polytech Inc.
+1 122 Apacer Technology
+1 123 Admor Memory
+1 124 FOXCONN
+1 125 Quadratics Superconductor
+1 126 3COM
+2 1 Camintonn Corporation
+2 2 ISOA Incorporated
+2 3 Agate Semiconductor
+2 4 ADMtek Incorporated
+2 5 HYPERTEC
+2 6 Adhoc Technologies
+2 7 MOSAID Technologies
+2 8 Ardent Technologies
+2 9 Switchcore
+2 10 Cisco Systems, Inc.
+2 11 Allayer Technologies
+2 12 WorkX AG (Wichman)
+2 13 Oasis Semiconductor
+2 14 Novanet Semiconductor
+2 15 E-M Solutions
+2 16 Power General
+2 17 Advanced Hardware Arch.
+2 18 Inova Semiconductors GmbH
+2 19 Telocity
+2 20 Delkin Devices
+2 21 Symagery Microsystems
+2 22 C-Port Corporation
+2 23 SiberCore Technologies
+2 24 Southland Microsystems
+2 25 Malleable Technologies
+2 26 Kendin Communications
+2 27 Great Technology Microcomputer
+2 28 Sanmina Corporation
+2 29 HADCO Corporation
+2 30 Corsair
+2 31 Actrans System Inc.
+2 32 ALPHA Technologies
+2 33 Silicon Laboratories, Inc. (Cygnal)
+2 34 Artesyn Technologies
+2 35 Align Manufacturing
+2 36 Peregrine Semiconductor
+2 37 Chameleon Systems
+2 38 Aplus Flash Technology
+2 39 MIPS Technologies
+2 40 Chrysalis ITS
+2 41 ADTEC Corporation
+2 42 Kentron Technologies
+2 43 Win Technologies
+2 44 Tezzaron Semiconductor
+2 45 Extreme Packet Devices
+2 46 RF Micro Devices
+2 47 Siemens AG
+2 48 Sarnoff Corporation
+2 49 Itautec SA
+2 50 Radiata Inc.
+2 51 Benchmark Elect. (AVEX)
+2 52 Legend
+2 53 SpecTek Incorporated
+2 54 Hi/fn
+2 55 Enikia Incorporated
+2 56 SwitchOn Networks
+2 57 AANetcom Incorporated
+2 58 Micro Memory Bank
+2 59 ESS Technology
+2 60 Virata Corporation
+2 61 Excess Bandwidth
+2 62 West Bay Semiconductor
+2 63 DSP Group
+2 64 Newport Communications
+2 65 Chip2Chip Incorporated
+2 66 Phobos Corporation
+2 67 Intellitech Corporation
+2 68 Nordic VLSI ASA
+2 69 Ishoni Networks
+2 70 Silicon Spice
+2 71 Alchemy Semiconductor
+2 72 Agilent Technologies
+2 73 Centillium Communications
+2 74 W.L. Gore
+2 75 HanBit Electronics
+2 76 GlobeSpan
+2 77 Element 14
+2 78 Pycon
+2 79 Saifun Semiconductors
+2 80 Sibyte, Incorporated
+2 81 MetaLink Technologies
+2 82 Feiya Technology
+2 83 I & C Technology
+2 84 Shikatronics
+2 85 Elektrobit
+2 86 Megic
+2 87 Com-Tier
+2 88 Malaysia Micro Solutions
+2 89 Hyperchip
+2 90 Gemstone Communications
+2 91 Anadigm
+2 92 3ParData
+2 93 Mellanox Technologies
+2 94 Tenx Technologies
+2 95 Helix AG
+2 96 Domosys
+2 97 Skyup Technology
+2 98 HiNT Corporation
+2 99 Chiaro
+2 100 MDT Technologies GmbH
+2 101 Exbit Technology A/S
+2 102 Integrated Technology Express
+2 103 AVED Memory
+2 104 Legerity
+2 105 Jasmine Networks
+2 106 Caspian Networks
+2 107 nCUBE
+2 108 Silicon Access Networks
+2 109 FDK Corporation
+2 110 High Bandwidth Access
+2 111 MultiLink Technology
+2 112 BRECIS
+2 113 World Wide Packets
+2 114 APW
+2 115 Chicory Systems
+2 116 Xstream Logic
+2 117 Fast-Chip
+2 118 Zucotto Wireless
+2 119 Realchip
+2 120 Galaxy Power
+2 121 eSilicon
+2 122 Morphics Technology
+2 123 Accelerant Networks
+2 124 Silicon Wave
+2 125 SandCraft
+2 126 Elpida
+3 1 Solectron
+3 2 Optosys Technologies
+3 3 Buffalo
+3 4 TriMedia Technologies
+3 5 Cyan Technologies
+3 6 Global Locate
+3 7 Optillion
+3 8 Terago Communications
+3 9 Ikanos Communications
+3 10 Princeton Technology
+3 11 Nanya Technology
+3 12 Elite Flash Storage
+3 13 Mysticom
+3 14 LightSand Communications
+3 15 ATI Technologies
+3 16 Agere Systems
+3 17 NeoMagic
+3 18 AuroraNetics
+3 19 Golden Empire
+3 20 Mushkin
+3 21 Tioga Technologies
+3 22 Netlist
+3 23 TeraLogic
+3 24 Cicada Semiconductor
+3 25 Centon Electronics
+3 26 Tyco Electronics
+3 27 Magis Works
+3 28 Zettacom
+3 29 Cogency Semiconductor
+3 30 Chipcon AS
+3 31 Aspex Technology
+3 32 F5 Networks
+3 33 Programmable Silicon Solutions
+3 34 ChipWrights
+3 35 Acorn Networks
+3 36 Quicklogic
+3 37 Kingmax Semiconductor
+3 38 BOPS
+3 39 Flasys
+3 40 BitBlitz Communications
+3 41 eMemory Technology
+3 42 Procket Networks
+3 43 Purple Ray
+3 44 Trebia Networks
+3 45 Delta Electronics
+3 46 Onex Communications
+3 47 Ample Communications
+3 48 Memory Experts Intl
+3 49 Astute Networks
+3 50 Azanda Network Devices
+3 51 Dibcom
+3 52 Tekmos
+3 53 API NetWorks
+3 54 Bay Microsystems
+3 55 Firecron Ltd
+3 56 Resonext Communications
+3 57 Tachys Technologies
+3 58 Equator Technology
+3 59 Concept Computer
+3 60 SILCOM
+3 61 3Dlabs
+3 62 c't Magazine
+3 63 Sanera Systems
+3 64 Silicon Packets
+3 65 Viasystems Group
+3 66 Simtek
+3 67 Semicon Devices Singapore
+3 68 Satron Handelsges
+3 69 Improv Systems
+3 70 INDUSYS GmbH
+3 71 Corrent
+3 72 Infrant Technologies
+3 73 Ritek Corp
+3 74 empowerTel Networks
+3 75 Hypertec
+3 76 Cavium Networks
+3 77 PLX Technology
+3 78 Massana Design
+3 79 Intrinsity
+3 80 Valence Semiconductor
+3 81 Terawave Communications
+3 82 IceFyre Semiconductor
+3 83 Primarion
+3 84 Picochip Designs Ltd
+3 85 Silverback Systems
+3 86 Jade Star Technologies
+3 87 Pijnenburg Securealink
+3 88 takeMS - Ultron AG
+3 89 Cambridge Silicon Radio
+3 90 Swissbit
+3 91 Nazomi Communications
+3 92 eWave System
+3 93 Rockwell Collins
+3 94 Picocel Co., Ltd.
+3 95 Alphamosaic Ltd
+3 96 Sandburst
+3 97 SiCon Video
+3 98 NanoAmp Solutions
+3 99 Ericsson Technology
+3 100 PrairieComm
+3 101 Mitac International
+3 102 Layer N Networks
+3 103 MtekVision
+3 104 Allegro Networks
+3 105 Marvell Semiconductors
+3 106 Netergy Microelectronic
+3 107 NVIDIA
+3 108 Internet Machines
+3 109 Memorysolution GmbH
+3 110 Litchfield Communication
+3 111 Accton Technology
+3 112 Teradiant Networks
+3 113 Scaleo Chip
+3 114 Cortina Systems
+3 115 RAM Components
+3 116 Raqia Networks
+3 117 ClearSpeed
+3 118 Matsushita Battery
+3 119 Xelerated
+3 120 SimpleTech
+3 121 Utron Technology
+3 122 Astec International
+3 123 AVM gmbH
+3 124 Redux Communications
+3 125 Dot Hill Systems
+3 126 TeraChip
+4 1 T-RAM Incorporated
+4 2 Innovics Wireless
+4 3 Teknovus
+4 4 KeyEye Communications
+4 5 Runcom Technologies
+4 6 RedSwitch
+4 7 Dotcast
+4 8 Silicon Mountain Memory
+4 9 Signia Technologies
+4 10 Pixim
+4 11 Galazar Networks
+4 12 White Electronic Designs
+4 13 Patriot Scientific
+4 14 Neoaxiom Corporation
+4 15 3Y Power Technology
+4 16 Scaleo Chip
+4 17 Potentia Power Systems
+4 18 C-guys Incorporated
+4 19 Digital Communications Technology Incorporated
+4 20 Silicon-Based Technology
+4 21 Fulcrum Microsystems
+4 22 Positivo Informatica Ltd
+4 23 XIOtech Corporation
+4 24 PortalPlayer
+4 25 Zhiying Software
+4 26 Parker Vision, Inc.
+4 27 Phonex Broadband
+4 28 Skyworks Solutions
+4 29 Entropic Communications
+4 30 I'M Intelligent Memory Ltd
+4 31 Zensys A/S
+4 32 Legend Silicon Corp.
+4 33 sci-worx GmbH
+4 34 SMSC
+4 35 Renesas Electronics
+4 36 Raza Microelectronics
+4 37 Phyworks
+4 38 MediaTek
+4 39 Non-cents Productions
+4 40 US Modular
+4 41 Wintegra Ltd
+4 42 Mathstar
+4 43 StarCore
+4 44 Oplus Technologies
+4 45 Mindspeed
+4 46 Just Young Computer
+4 47 Radia Communications
+4 48 OCZ
+4 49 Emuzed
+4 50 LOGIC Devices
+4 51 Inphi Corporation
+4 52 Quake Technologies
+4 53 Vixel
+4 54 SolusTek
+4 55 Kongsberg Maritime
+4 56 Faraday Technology
+4 57 Altium Ltd.
+4 58 Insyte
+4 59 ARM Ltd.
+4 60 DigiVision
+4 61 Vativ Technologies
+4 62 Endicott Interconnect Technologies
+4 63 Pericom
+4 64 Bandspeed
+4 65 LeWiz Communications
+4 66 CPU Technology
+4 67 Ramaxel Technology
+4 68 DSP Group
+4 69 Axis Communications
+4 70 Legacy Electronics
+4 71 Chrontel
+4 72 Powerchip Semiconductor
+4 73 MobilEye Technologies
+4 74 Excel Semiconductor
+4 75 A-DATA Technology
+4 76 VirtualDigm
+4 77 G Skill Intl
+4 78 Quanta Computer
+4 79 Yield Microelectronics
+4 80 Afa Technologies
+4 81 KINGBOX Technology Co. Ltd.
+4 82 Ceva
+4 83 iStor Networks
+4 84 Advance Modules
+4 85 Microsoft
+4 86 Open-Silicon
+4 87 Goal Semiconductor
+4 88 ARC International
+4 89 Simmtec
+4 90 Metanoia
+4 91 Key Stream
+4 92 Lowrance Electronics
+4 93 Adimos
+4 94 SiGe Semiconductor
+4 95 Fodus Communications
+4 96 Credence Systems Corp.
+4 97 Genesis Microchip Inc.
+4 98 Vihana, Inc.
+4 99 WIS Technologies
+4 100 GateChange Technologies
+4 101 High Density Devices AS
+4 102 Synopsys
+4 103 Gigaram
+4 104 Enigma Semiconductor Inc.
+4 105 Century Micro Inc.
+4 106 Icera Semiconductor
+4 107 Mediaworks Integrated Systems
+4 108 O'Neil Product Development
+4 109 Supreme Top Technology Ltd.
+4 110 MicroDisplay Corporation
+4 111 Team Group Inc.
+4 112 Sinett Corporation
+4 113 Toshiba Corporation
+4 114 Tensilica
+4 115 SiRF Technology
+4 116 Bacoc Inc.
+4 117 SMaL Camera Technologies
+4 118 Thomson SC
+4 119 Airgo Networks
+4 120 Wisair Ltd.
+4 121 SigmaTel
+4 122 Arkados
+4 123 Compete IT gmbH Co. KG
+4 124 Eudar Technology Inc.
+4 125 Focus Enhancements
+4 126 Xyratex
+5 1 Specular Networks
+5 2 Patriot Memory
+5 3 U-Chip Technology Corp.
+5 4 Silicon Optix
+5 5 Greenfield Networks
+5 6 CompuRAM GmbH
+5 7 Stargen, Inc.
+5 8 NetCell Corporation
+5 9 Excalibrus Technologies Ltd
+5 10 SCM Microsystems
+5 11 Xsigo Systems, Inc.
+5 12 CHIPS & Systems Inc
+5 13 Tier 1 Multichip Solutions
+5 14 CWRL Labs
+5 15 Teradici
+5 16 Gigaram, Inc.
+5 17 g2 Microsystems
+5 18 PowerFlash Semiconductor
+5 19 P.A. Semi, Inc.
+5 20 NovaTech Solutions, S.A.
+5 21 c2 Microsystems, Inc.
+5 22 Level5 Networks
+5 23 COS Memory AG
+5 24 Innovasic Semiconductor
+5 25 02IC Co. Ltd
+5 26 Tabula, Inc.
+5 27 Crucial Technology
+5 28 Chelsio Communications
+5 29 Solarflare Communications
+5 30 Xambala Inc.
+5 31 EADS Astrium
+5 32 Terra Semiconductor Inc.
+5 33 Imaging Works, Inc.
+5 34 Astute Networks, Inc.
+5 35 Tzero
+5 36 Emulex
+5 37 Power-One
+5 38 Pulse~LINK Inc.
+5 39 Hon Hai Precision Industry
+5 40 White Rock Networks Inc.
+5 41 Telegent Systems USA, Inc.
+5 42 Atrua Technologies, Inc.
+5 43 Acbel Polytech Inc.
+5 44 eRide Inc.
+5 45 ULi Electronics Inc.
+5 46 Magnum Semiconductor Inc.
+5 47 neoOne Technology, Inc.
+5 48 Connex Technology, Inc.
+5 49 Stream Processors, Inc.
+5 50 Focus Enhancements
+5 51 Telecis Wireless, Inc.
+5 52 uNav Microelectronics
+5 53 Tarari, Inc.
+5 54 Ambric, Inc.
+5 55 Newport Media, Inc.
+5 56 VMTS
+5 57 Enuclia Semiconductor, Inc.
+5 58 Virtium Technology Inc.
+5 59 Solid State System Co., Ltd.
+5 60 Kian Tech LLC
+5 61 Artimi
+5 62 Power Quotient International
+5 63 Avago Technologies
+5 64 ADTechnology
+5 65 Sigma Designs
+5 66 SiCortex, Inc.
+5 67 Ventura Technology Group
+5 68 eASIC
+5 69 M.H.S. SAS
+5 70 Micro Star International
+5 71 Rapport Inc.
+5 72 Makway International
+5 73 Broad Reach Engineering Co.
+5 74 Semiconductor Mfg Intl Corp
+5 75 SiConnect
+5 76 FCI USA Inc.
+5 77 Validity Sensors
+5 78 Coney Technology Co. Ltd.
+5 79 Spans Logic
+5 80 Neterion Inc.
+5 81 Qimonda
+5 82 New Japan Radio Co. Ltd.
+5 83 Velogix
+5 84 Montalvo Systems
+5 85 iVivity Inc.
+5 86 Walton Chaintech
+5 87 AENEON
+5 88 Lorom Industrial Co. Ltd.
+5 89 Radiospire Networks
+5 90 Sensio Technologies, Inc.
+5 91 Nethra Imaging
+5 92 Hexon Technology Pte Ltd
+5 93 CompuStocx (CSX)
+5 94 Methode Electronics, Inc.
+5 95 Connect One Ltd.
+5 96 Opulan Technologies
+5 97 Septentrio NV
+5 98 Goldenmars Technology Inc.
+5 99 Kreton Corporation
+5 100 Cochlear Ltd.
+5 101 Altair Semiconductor
+5 102 NetEffect, Inc.
+5 103 Spansion, Inc.
+5 104 Taiwan Semiconductor Mfg
+5 105 Emphany Systems Inc.
+5 106 ApaceWave Technologies
+5 107 Mobilygen Corporation
+5 108 Tego
+5 109 Cswitch Corporation
+5 110 Haier (Beijing) IC Design Co.
+5 111 MetaRAM
+5 112 Axel Electronics Co. Ltd.
+5 113 Tilera Corporation
+5 114 Aquantia
+5 115 Vivace Semiconductor
+5 116 Redpine Signals
+5 117 Octalica
+5 118 InterDigital Communications
+5 119 Avant Technology
+5 120 Asrock, Inc.
+5 121 Availink
+5 122 Quartics, Inc.
+5 123 Element CXI
+5 124 Innovaciones Microelectronicas
+5 125 VeriSilicon Microelectronics
+5 126 W5 Networks
+6 1 MOVEKING
+6 2 Mavrix Technology, Inc.
+6 3 CellGuide Ltd.
+6 4 Faraday Technology
+6 5 Diablo Technologies, Inc.
+6 6 Jennic
+6 7 Octasic
+6 8 Molex Incorporated
+6 9 3Leaf Networks
+6 10 Bright Micron Technology
+6 11 Netxen
+6 12 NextWave Broadband Inc.
+6 13 DisplayLink
+6 14 ZMOS Technology
+6 15 Tec-Hill
+6 16 Multigig, Inc.
+6 17 Amimon
+6 18 Euphonic Technologies, Inc.
+6 19 BRN Phoenix
+6 20 InSilica
+6 21 Ember Corporation
+6 22 Avexir Technologies Corporation
+6 23 Echelon Corporation
+6 24 Edgewater Computer Systems
+6 25 XMOS Semiconductor Ltd.
+6 26 GENUSION, Inc.
+6 27 Memory Corp NV
+6 28 SiliconBlue Technologies
+6 29 Rambus Inc.
+6 30 Andes Technology Corporation
+6 31 Coronis Systems
+6 32 Achronix Semiconductor
+6 33 Siano Mobile Silicon Ltd.
+6 34 Semtech Corporation
+6 35 Pixelworks Inc.
+6 36 Gaisler Research AB
+6 37 Teranetics
+6 38 Toppan Printing Co. Ltd.
+6 39 Kingxcon
+6 40 Silicon Integrated Systems
+6 41 I-O Data Device, Inc.
+6 42 NDS Americas Inc.
+6 43 Solomon Systech Limited
+6 44 On Demand Microelectronics
+6 45 Amicus Wireless Inc.
+6 46 SMARDTV SNC
+6 47 Comsys Communication Ltd.
+6 48 Movidia Ltd.
+6 49 Javad GNSS, Inc.
+6 50 Montage Technology Group
+6 51 Trident Microsystems
+6 52 Super Talent
+6 53 Optichron, Inc.
+6 54 Future Waves UK Ltd.
+6 55 SiBEAM, Inc.
+6 56 Inicore, Inc.
+6 57 Virident Systems
+6 58 M2000, Inc.
+6 59 ZeroG Wireless, Inc.
+6 60 Gingle Technology Co. Ltd.
+6 61 Space Micro Inc.
+6 62 Wilocity
+6 63 Novafora, Inc.
+6 64 iKoa Corporation
+6 65 ASint Technology
+6 66 Ramtron
+6 67 Plato Networks Inc.
+6 68 IPtronics AS
+6 69 Infinite-Memories
+6 70 Parade Technologies Inc.
+6 71 Dune Networks
+6 72 GigaDevice Semiconductor
+6 73 Modu Ltd.
+6 74 CEITEC
+6 75 Northrop Grumman
+6 76 XRONET Corporation
+6 77 Sicon Semiconductor AB
+6 78 Atla Electronics Co. Ltd.
+6 79 TOPRAM Technology
+6 80 Silego Technology Inc.
+6 81 Kinglife
+6 82 Ability Industries Ltd.
+6 83 Silicon Power Computer & Communications
+6 84 Augusta Technology, Inc.
+6 85 Nantronics Semiconductors
+6 86 Hilscher Gesellschaft
+6 87 Quixant Ltd.
+6 88 Percello Ltd.
+6 89 NextIO Inc.
+6 90 Scanimetrics Inc.
+6 91 FS-Semi Company Ltd.
+6 92 Infinera Corporation
+6 93 SandForce Inc.
+6 94 Lexar Media
+6 95 Teradyne Inc.
+6 96 Memory Exchange Corp.
+6 97 Suzhou Smartek Electronics
+6 98 Avantium Corporation
+6 99 ATP Electronics Inc.
+6 100 Valens Semiconductor Ltd
+6 101 Agate Logic, Inc.
+6 102 Netronome
+6 103 Zenverge, Inc.
+6 104 N-trig Ltd
+6 105 SanMax Technologies Inc.
+6 106 Contour Semiconductor Inc.
+6 107 TwinMOS
+6 108 Silicon Systems, Inc.
+6 109 V-Color Technology Inc.
+6 110 Certicom Corporation
+6 111 JSC ICC Milandr
+6 112 PhotoFast Global Inc.
+6 113 InnoDisk Corporation
+6 114 Muscle Power
+6 115 Energy Micro
+6 116 Innofidei
+6 117 CopperGate Communications
+6 118 Holtek Semiconductor Inc.
+6 119 Myson Century, Inc.
+6 120 FIDELIX
+6 121 Red Digital Cinema
+6 122 Densbits Technology
+6 123 Zempro
+6 124 MoSys
+6 125 Provigent
+6 126 Triad Semiconductor, Inc.
+7 1 Siklu Communication Ltd.
+7 2 A Force Manufacturing Ltd.
+7 3 Strontium
+7 4 ALi Corp
+7 5 Siglead, Inc.
+7 6 Ubicom, Inc.
+7 7 Unifosa Corporation
+7 8 Stretch, Inc.
+7 9 Lantiq Deutschland GmbH
+7 10 Visipro
+7 11 EKMemory
+7 12 Microelectronics Institute ZTE
+7 13 u-blox AG
+7 14 Carry Technology Co. Ltd.
+7 15 Nokia
+7 16 King Tiger Technology
+7 17 Sierra Wireless
+7 18 HT Micron
+7 19 Albatron Technology Co. Ltd.
+7 20 Leica Geosystems AG
+7 21 BroadLight
+7 22 AEXEA
+7 23 ClariPhy Communications, Inc.
+7 24 Green Plug
+7 25 Design Art Networks
+7 26 Mach Xtreme Technology Ltd.
+7 27 ATO Solutions Co. Ltd.
+7 28 Ramsta
+7 29 Greenliant Systems, Ltd.
+7 30 Teikon
+7 31 Antec Hadron
+7 32 NavCom Technology, Inc.
+7 33 Shanghai Fudan Microelectronics
+7 34 Calxeda, Inc.
+7 35 JSC EDC Electronics
+7 36 Kandit Technology Co. Ltd.
+7 37 Ramos Technology
+7 38 Goldenmars Technology
+7 39 XeL Technology Inc.
+7 40 Newzone Corporation
+7 41 ShenZhen MercyPower Tech
+7 42 Nanjing Yihuo Technology
+7 43 Nethra Imaging Inc.
+7 44 SiTel Semiconductor BV
+7 45 SolidGear Corporation
+7 46 Topower Computer Ind Co Ltd.
+7 47 Wilocity
+7 48 Profichip GmbH
+7 49 Gerad Technologies
+7 50 Ritek Corporation
+7 51 Gomos Technology Limited
+7 52 Memoright Corporation
+7 53 D-Broad, Inc.
+7 54 HiSilicon Technologies
+7 55 Syndiant Inc.
+7 56 Enverv Inc.
+7 57 Cognex
+7 58 Xinnova Technology Inc.
+7 59 Ultron AG
+7 60 Concord Idea Corporation
+7 61 AIM Corporation
+7 62 Lifetime Memory Products
+7 63 Ramsway
+7 64 Recore Systems BV
+7 65 Haotian Jinshibo Science Tech
+7 66 Being Advanced Memory
+7 67 Adesto Technologies
+7 68 Giantec Semiconductor, Inc.
+7 69 HMD Electronics AG
+7 70 Gloway International (HK)
+7 71 Kingcore
+7 72 Anucell Technology Holding
+7 73 Accord Software & Systems Pvt. Ltd.
+7 74 Active-Semi Inc.
+7 75 Denso Corporation
+7 76 TLSI Inc.
+7 77 Shenzhen Daling Electronic Co. Ltd.
+7 78 Mustang
+7 79 Orca Systems
+7 80 Passif Semiconductor
+7 81 GigaDevice Semiconductor (Beijing) Inc.
+7 82 Memphis Electronic
+7 83 Beckhoff Automation GmbH
+7 84 Harmony Semiconductor Corp
+7 85 Air Computers SRL
+7 86 TMT Memory
+7 87 Eorex Corporation
+7 88 Xingtera
+7 89 Netsol
+7 90 Bestdon Technology Co. Ltd.
+7 91 Baysand Inc.
+7 92 Uroad Technology Co. Ltd.
+7 93 Wilk Elektronik S.A.
+7 94 AAI
+7 95 Harman
+7 96 Berg Microelectronics Inc.
+7 97 ASSIA, Inc.
+7 98 Visiontek Products LLC
+7 99 OCMEMORY
+7 100 Welink Solution Inc.
+7 101 Shark Gaming
+7 102 Avalanche Technology
+7 103 R&D Center ELVEES OJSC
+7 104 KingboMars Technology Co. Ltd.
+7 105 High Bridge Solutions Industria Eletronica
+7 106 Transcend Technology Co. Ltd.
+7 107 Everspin Technologies
+7 108 Hon-Hai Precision
+7 109 Smart Storage Systems
+7 110 Toumaz Group
+7 111 Zentel Electronics Corporation
+7 112 Panram International Corporation
+7 113 Silicon Space Technology
+7 114 LITE-ON IT Corporation
+7 115 Inuitive
+7 116 HMicro
+7 117 BittWare Inc.
+7 118 GLOBALFOUNDRIES
+7 119 ACPI Digital Co. Ltd
+7 120 Annapurna Labs
+7 121 AcSiP Technology Corporation
+7 122 Idea! Electronic Systems
+7 123 Gowe Technology Co. Ltd
+7 124 Hermes Testing Solutions Inc.
+7 125 Positivo BGH
+7 126 Intelligence Silicon Technology
+8 1 3D PLUS
+8 2 Diehl Aerospace
+8 3 Fairchild
+8 4 Mercury Systems
+8 5 Sonics Inc.
+8 6 Emerson Automation Solutions
+8 7 Shenzhen Jinge Information Co. Ltd
+8 8 SCWW
+8 9 Silicon Motion Inc.
+8 10 Anurag
+8 11 King Kong
+8 12 FROM30 Co. Ltd
+8 13 Gowin Semiconductor Corp
+8 14 Fremont Micro Devices Ltd
+8 15 Ericsson Modems
+8 16 Exelis
+8 17 Satixfy Ltd
+8 18 Galaxy Microsystems Ltd
+8 19 Gloway International Co. Ltd
+8 20 Lab
+8 21 Smart Energy Instruments
+8 22 Approved Memory Corporation
+8 23 Axell Corporation
+8 24 Essencore Limited
+8 25 Phytium
+8 26 Xi’an UniIC Semiconductors Co Ltd
+8 27 Ambiq Micro
+8 28 eveRAM Technology Inc.
+8 29 Infomax
+8 30 Butterfly Network Inc.
+8 31 Shenzhen City Gcai Electronics
+8 32 Stack Devices Corporation
+8 33 ADK Media Group
+8 34 TSP Global Co. Ltd
+8 35 HighX
+8 36 Shenzhen Elicks Technology
+8 37 ISSI/Chingis
+8 38 Google Inc.
+8 39 Dasima International Development
+8 40 Leahkinn Technology Limited
+8 41 HIMA Paul Hildebrandt GmbH Co KG
+8 42 Keysight Technologies
+8 43 Techcomp International (Fastable)
+8 44 Ancore Technology Corporation
+8 45 Nuvoton
+8 46 Korea Uhbele International Group Ltd
+8 47 Ikegami Tsushinki Co. Ltd
+8 48 RelChip Inc.
+8 49 Baikal Electronics
+8 50 Nemostech Inc.
+8 51 Memorysolution GmbH
+8 52 Silicon Integrated Systems Corporation
+8 53 Xiede
+8 54 BRC
+8 55 Flash Chi
+8 56 Jone
+8 57 GCT Semiconductor Inc.
+8 58 Hong Kong Zetta Device Technology
+8 59 Unimemory Technology(s) Pte Ltd
+8 60 Cuso
+8 61 Kuso
+8 62 Uniquify Inc.
+8 63 Skymedi Corporation
+8 64 Core Chance Co. Ltd
+8 65 Tekism Co. Ltd
+8 66 Seagate Technology PLC
+8 67 Hong Kong Gaia Group Co. Limited
+8 68 Gigacom Semiconductor LLC
+8 69 V2 Technologies
+8 70 TLi
+8 71 Neotion
+8 72 Lenovo
+8 73 Shenzhen Zhongteng Electronic Corp. Ltd
+8 74 Compound Photonics
+8 75 In2H2 Inc
+8 76 Shenzhen Pango Microsystems Co. Ltd
+8 77 Vasekey
+8 78 Cal-Comp Industria de Semicondutores
+8 79 Eyenix Co. Ltd
+8 80 Heoriady
+8 81 Accelerated Memory Production Inc.
+8 82 INVECAS Inc.
+8 83 AP Memory
+8 84 Douqi Technology
+8 85 Etron Technology Inc.
+8 86 Indie Semiconductor
+8 87 Socionext Inc.
+8 88 HGST
+8 89 EVGA
+8 90 Audience Inc.
+8 91 EpicGear
+8 92 Vitesse Enterprise Co.
+8 93 Foxtronn International Corporation
+8 94 Bretelon Inc.
+8 95 Graphcore
+8 96 Eoplex Inc
+8 97 MaxLinear Inc
+8 98 ETA Devices
+8 99 LOKI
+8 100 IMS Electronics Co Ltd
+8 101 Dosilicon Co Ltd
+8 102 Dolphin Integration
+8 103 Shenzhen Mic Electronics Technolog
+8 104 Boya Microelectronics Inc
+8 105 Geniachip (Roche)
+8 106 Axign
+8 107 Kingred Electronic Technology Ltd
+8 108 Chao Yue Zhuo Computer Business Dept.
+8 109 Guangzhou Si Nuo Electronic Technology.
+8 110 Crocus Technology Inc
+8 111 Creative Chips GmbH
+8 112 GE Aviation Systems LLC.
+8 113 Asgard
+8 114 Good Wealth Technology Ltd
+8 115 TriCor Technologies
+8 116 Nova-Systems GmbH
+8 117 JUHOR
+8 118 Zhuhai Douke Commerce Co Ltd
+8 119 DSL Memory
+8 120 Anvo-Systems Dresden GmbH
+8 121 Realtek
+8 122 AltoBeam
+8 123 Wave Computing
+8 124 Beijing TrustNet Technology Co Ltd
+8 125 Innovium Inc
+8 126 Starsway Technology Limited
+9 1 Weltronics Co LTD
+9 2 VMware Inc
+9 3 Hewlett Packard Enterprise
+9 4 INTENSO
+9 5 Puya Semiconductor
+9 6 MEMORFI
+9 7 MSC Technologies GmbH
+9 8 Txrui
+9 9 SiFive Inc
+9 10 Spreadtrum Communications
+9 11 XTX Technology Limited
+9 12 UMAX Technology
+9 13 Shenzhen Yong Sheng Technology
+9 14 SNOAMOO (Shenzhen Kai Zhuo Yue)
+9 15 Daten Tecnologia LTDA
+9 16 Shenzhen XinRuiYan Electronics
+9 17 Eta Compute
+9 18 Energous
+9 19 Raspberry Pi Trading Ltd
+9 20 Shenzhen Chixingzhe Tech Co Ltd
+9 21 Silicon Mobility
+9 22 IQ-Analog Corporation
+9 23 Uhnder Inc
+9 24 Impinj
+9 25 DEPO Computers
+9 26 Nespeed Sysems
+9 27 Yangtze Memory Technologies Co Ltd
+9 28 MemxPro Inc
+9 29 Tammuz Co Ltd
+9 30 Allwinner Technology
+9 31 Shenzhen City Futian District Qing Xuan Tong Computer Trading Firm
+9 32 XMC
+9 33 Teclast
+9 34 Maxsun
+9 35 Haiguang Integrated Circuit Design
+9 36 RamCENTER Technology
+9 37 Phison Electronics Corporation
+9 38 Guizhou Huaxintong Semi-Conductor
+9 39 Network Intelligence
+9 40 Continental Technology (Holdings)
+9 41 Guangzhou Huayan Suning Electronic
+9 42 Guangzhou Zhouji Electronic Co Ltd
+9 43 Shenzhen Giant Hui Kang Tech Co Ltd
+9 44 Shenzhen Yilong Innovative Co Ltd
+9 45 Neo Forza
+9 46 Lyontek Inc
+9 47 Shanghai Kuxin Microelectronics Ltd
+9 48 Shenzhen Larix Technology Co Ltd
+9 49 Qbit Semiconductor Ltd
+9 50 Insignis Technology Corporation
+9 51 Lanson Memory Co Ltd
+9 52 Shenzhen Superway Electronics Co Ltd
+9 53 Canaan-Creative Co Ltd
+9 54 Black Diamond Memory
+9 55 Shenzhen City Parker Baking Electronics
+9 56 Shenzhen Baihong Technology Co Ltd
+9 57 GEO Semiconductors
+9 58 OCPC
+9 59 Artery Technology Co Ltd
+9 60 Jinyu
+9 61 ShenzhenYing Chi Technology Development
+9 62 Shenzhen Pengcheng Xin Technology
+9 63 Pegasus Semiconductor (Shanghai) Co
+9 64 Mythic Inc
+9 65 Elmos Semiconductor AG
+9 66 Kllisre
+9 67 Shenzhen Winconway Technology
+9 68 Shenzhen Xingmem Technology Corp
+9 69 Gold Key Technology Co Ltd
+9 70 Habana Labs Ltd
+9 71 Hoodisk Electronics Co Ltd
+9 72 SemsoTai (SZ) Technology Co Ltd
+9 73 OM Nanotech Pvt. Ltd
+9 74 Shenzhen Zhifeng Weiye Technology
+9 75 Xinshirui (Shenzhen) Electronics Co
+9 76 Guangzhou Zhong Hao Tian Electronic
+9 77 Shenzhen Longsys Electronics Co Ltd
+9 78 Deciso B.V.
+9 79 Puya Semiconductor (Shenzhen)
+9 80 Shenzhen Veineda Technology Co Ltd
+9 81 Antec Memory
+9 82 Cortus SAS
+9 83 Dust Leopard
+9 84 MyWo AS
+9 85 J&A Information Inc
+9 86 Shenzhen JIEPEI Technology Co Ltd
+9 87 Heidelberg University
+9 88 Flexxon PTE Ltd
+9 89 Wiliot
+9 90 Raysun Electronics International Ltd
+9 91 Aquarius Production Company LLC
+9 92 MACNICA DHW LTDA
+9 93 Intelimem
+9 94 Zbit Semiconductor Inc
+9 95 Shenzhen Technology Co Ltd
+9 96 Signalchip
+9 97 Shenzen Recadata Storage Technology
+9 98 Hyundai Technology
+9 99 Shanghai Fudi Investment Development
+9 100 Aixi Technology
+9 101 Tecon MT
+9 102 Onda Electric Co Ltd
+9 103 Jinshen
+9 104 Kimtigo Semiconductor (HK) Limited
+9 105 IIT Madras
+9 106 Shenshan (Shenzhen) Electronic
+9 107 Hefei Core Storage Electronic Limited
+9 108 Colorful Technology Ltd
+9 109 Visenta (Xiamen) Technology Co Ltd
+9 110 Roa Logic BV
+9 111 NSITEXE Inc
+9 112 Hong Kong Hyunion Electronics
+9 113 ASK Technology Group Limited
+9 114 GIGA-BYTE Technology Co Ltd
+9 115 Terabyte Co Ltd
+9 116 Hyundai Inc
+9 117 EXCELERAM
+9 118 PsiKick
+9 119 Netac Technology Co Ltd
+9 120 PCCOOLER
+9 121 Jiangsu Huacun Electronic Technology
+9 122 Shenzhen Micro Innovation Industry
+9 123 Beijing Tongfang Microelectronics Co
+9 124 XZN Storage Technology
+9 125 ChipCraft Sp. z.o.o.
+9 126 ALLFLASH Technology Limited
+10 1 Foerd Technology Co Ltd
+10 2 KingSpec
+10 3 Codasip GmbH
+10 4 SL Link Co Ltd
+10 5 Shenzhen Kefu Technology Co Limited
+10 6 Shenzhen ZST Electronics Technology
+10 7 Kyokuto Electronic Inc
+10 8 Warrior Technology
+10 9 TRINAMIC Motion Control GmbH & Co
+10 10 PixelDisplay Inc
+10 11 Shenzhen Futian District Bo Yueda Elec
+10 12 Richtek Power
+10 13 Shenzhen LianTeng Electronics Co Ltd
+10 14 AITC Memory
+10 15 UNIC Memory Technology Co Ltd
+10 16 Shenzhen Huafeng Science Technology
+10 17 CXMT
+10 18 Guangzhou Xinyi Heng Computer Trading Firm
+10 19 SambaNova Systems
+10 20 V-GEN
+10 21 Jump Trading
+10 22 Ampere Computing
+10 23 Shenzhen Zhongshi Technology Co Ltd
+10 24 Shenzhen Zhongtian Bozhong Technology
+10 25 Tri-Tech International
+10 26 Silicon Intergrated Systems Corporation
+10 27 Shenzhen HongDingChen Information
+10 28 Plexton Holdings Limited
+10 29 AMS (Jiangsu Advanced Memory Semi)
+10 30 Wuhan Jing Tian Interconnected Tech Co
+10 31 Axia Memory Technology
+10 32 Chipset Technology Holding Limited
+10 33 Shenzhen Xinshida Technology Co Ltd
+10 34 Shenzhen Chuangshifeida Technology
+10 35 Guangzhou MiaoYuanJi Technology
+10 36 ADVAN Inc
+10 37 Shenzhen Qianhai Weishengda Electronic Commerce Company Ltd
+10 38 Guangzhou Guang Xie Cheng Trading
+10 39 StarRam International Co Ltd
+10 40 Shen Zhen XinShenHua Tech Co Ltd
+10 41 UltraMemory Inc
+10 42 New Coastline Global Tech Industry Co
+10 43 Sinker
+10 44 Diamond
+10 45 PUSKILL
+10 46 Guangzhou Hao Jia Ye Technology Co
+10 47 Ming Xin Limited
+10 48 Barefoot Networks
+10 49 Biwin Semiconductor (HK) Co Ltd
+10 50 UD INFO Corporation
+10 51 Trek Technology (S) PTE Ltd
+10 52 Xiamen Kingblaze Technology Co Ltd
+10 53 Shenzhen Lomica Technology Co Ltd
+10 54 Nuclei System Technology Co Ltd
+10 55 Wuhan Xun Zhan Electronic Technology
+10 56 Shenzhen Ingacom Semiconductor Ltd
+10 57 Zotac Technology Ltd
+10 58 Foxline
+10 59 Shenzhen Farasia Science Technology
+10 60 Efinix Inc
+10 61 Hua Nan San Xian Technology Co Ltd
+10 62 Goldtech Electronics Co Ltd
+10 63 Shanghai Han Rong Microelectronics Co
+10 64 Shenzhen Zhongguang Yunhe Trading
+10 65 Smart Shine(QingDao) Microelectronics
+10 66 Thermaltake Technology Co Ltd
+10 67 Shenzhen O'Yang Maile Technology Ltd
+10 68 UPMEM
+10 69 Chun Well Technology Holding Limited
+10 70 Astera Labs Inc
+10 71 Winconway
+10 72 Advantech Co Ltd
+10 73 Chengdu Fengcai Electronic Technology
+10 74 The Boeing Company
+10 75 Blaize Inc
+10 76 Ramonster Technology Co Ltd
+10 77 Wuhan Naonongmai Technology Co Ltd
+10 78 Shenzhen Hui ShingTong Technology
+10 79 Yourlyon
+10 80 Fabu Technology
+10 81 Shenzhen Yikesheng Technology Co Ltd
+10 82 NOR-MEM
+10 83 Cervoz Co Ltd
+10 84 Bitmain Technologies Inc
+10 85 Facebook Inc
+10 86 Shenzhen Longsys Electronics Co Ltd
+10 87 Guangzhou Siye Electronic Technology
+10 88 Silergy
+10 89 Adamway
+10 90 PZG
+10 91 Shenzhen King Power Electronics
+10 92 Guangzhou ZiaoFu Tranding Co Ltd
+10 93 Shenzhen SKIHOTAR Semiconductor
+10 94 PulseRain Technology
+10 95 Seeker Technology Limited
+10 96 Shenzhen OSCOO Tech Co Ltd
+10 97 Shenzhen Yze Technology Co Ltd
+10 98 Shenzhen Jieshuo Electronic Commerce
+10 99 Gazda
+10 100 Hua Wei Technology Co Ltd
+10 101 Esperanto Technologies
+10 102 JinSheng Electronic (Shenzhen) Co Ltd
+10 103 Shenzhen Shi Bolunshuai Technology
+10 104 Shanghai Rei Zuan Information Tech
+10 105 Fraunhofer IIS
+10 106 Kandou Bus SA
+10 107 Acer
+10 108 Artmem Technology Co Ltd
+10 109 Gstar Semiconductor Co Ltd
+10 110 ShineDisk
+10 111 Shenzhen CHN Technology Co Ltd
+10 112 UnionChip Semiconductor Co Ltd
+10 113 Tanbassh
+10 114 Shenzhen Tianyu Jieyun Intl Logistics
+10 115 MCLogic Inc
+10 116 Eorex Corporation
+10 117 Arm Technology (China) Co Ltd
+10 118 Lexar Co Limited
+10 119 QinetiQ Group PLC
+10 120 Exascend
+10 121 Hong Kong Hyunion Electronics Co Ltd
+10 122 Shenzhen Banghong Electronics Co Ltd
+10 123 MBit Wireless Inc
+10 124 Hex Five Security Inc
+10 125 ShenZhen Juhor Precision Tech Co Ltd
+10 126 Shenzhen Reeinno Technology Co Ltd
+11 1 ABIT Electronics (Shenzhen) Co Ltd
+11 2 Semidrive
+11 3 MyTek Electronics Corp
+11 4 Wxilicon Technology Co Ltd
+11 5 Shenzhen Meixin Electronics Ltd
+11 6 Ghost Wolf
+11 7 LiSion Technologies Inc
+11 8 Power Active Co Ltd
+11 9 Pioneer High Fidelity Taiwan Co. Ltd
+11 10 LuoSilk
+11 11 Shenzhen Chuangshifeida Technology
+11 12 Black Sesame Technologies Inc
+11 13 Jiangsu Xinsheng Intelligent Technology
+11 14 MLOONG
+11 15 Quadratica LLC
+11 16 Anpec Electronics
+11 17 Xi’an Morebeck Semiconductor Tech Co
+11 18 Kingbank Technology Co Ltd
+11 19 ITRenew Inc
+11 20 Shenzhen Eaget Innovation Tech Ltd
+11 21 Jazer
+11 22 Xiamen Semiconductor Investment Group
+11 23 Guangzhou Longdao Network Tech Co
+11 24 Shenzhen Futian SEC Electronic Market
+11 25 Allegro Microsystems LLC
+11 26 Hunan RunCore Innovation Technology
+11 27 C-Corsa Technology
+11 28 Zhuhai Chuangfeixin Technology Co Ltd
+11 29 Beijing InnoMem Technologies Co Ltd
+11 30 YooTin
+11 31 Shenzhen Pengxiong Technology Co Ltd
+11 32 Dongguan Yingbang Commercial Trading Co
+11 33 Shenzhen Ronisys Electronics Co Ltd
+11 34 Hongkong Xinlan Guangke Co Ltd
+11 35 Apex Microelectronics Co Ltd
+11 36 Beijing Hongda Jinming Technology Co Ltd
+11 37 Ling Rui Technology (Shenzhen) Co Ltd
+11 38 Hongkong Hyunion Electronics Co Ltd
+11 39 Starsystems Inc
+11 40 Shenzhen Yingjiaxun Industrial Co Ltd
+11 41 Dongguan Crown Code Electronic Commerce
+11 42 Monolithic Power Systems Inc
+11 43 WuHan SenNaiBo E-Commerce Co Ltd
+11 44 Hangzhou Hikstorage Technology Co
+11 45 Shenzhen Goodix Technology Co Ltd
+11 46 Aigo Electronic Technology Co Ltd
+11 47 Hefei Konsemi Storage Technology Co Ltd
+11 48 Cactus Technologies Limited
+11 49 DSIN
+11 50 Blu Wireless Technology
+11 51 Nanjing UCUN Technology Inc
+11 52 Acacia Communications
+11 53 Beijinjinshengyihe Technology Co Ltd
+11 54 Zyzyx
+11 55 T-HEAD Semiconductor Co Ltd
+11 56 Shenzhen Hystou Technology Co Ltd
+11 57 Syzexion
+11 58 Kembona
+11 59 Qingdao Thunderobot Technology Co Ltd
+11 60 Morse Micro
+11 61 Shenzhen Envida Technology Co Ltd
+11 62 UDStore Solution Limited
+11 63 Shunlie
+11 64 Shenzhen Xin Hong Rui Tech Ltd
+11 65 Shenzhen Yze Technology Co Ltd
+11 66 Shenzhen Huang Pu He Xin Technology
+11 67 Xiamen Pengpai Microelectronics Co Ltd
+11 68 JISHUN
+11 69 Shenzhen WODPOSIT Technology Co
+11 70 Unistar
+11 71 UNICORE Electronic (Suzhou) Co Ltd
+11 72 Axonne Inc
+11 73 Shenzhen SOVERECA Technology Co
+11 74 Dire Wolf
+11 75 Whampoa Core Technology Co Ltd
+11 76 CSI Halbleiter GmbH
+11 77 ONE Semiconductor
+11 78 SimpleMachines Inc
+11 79 Shenzhen Chengyi Qingdian Electronic
+11 80 Shenzhen Xinlianxin Network Technology
+11 81 Vayyar Imaging Ltd
+11 82 Paisen Network Technology Co Ltd
+11 83 Shenzhen Fengwensi Technology Co Ltd
+11 84 Caplink Technology Limited
+11 85 JJT Solution Co Ltd
+11 86 HOSIN Global Electronics Co Ltd
+11 87 Shenzhen KingDisk Century Technology
+11 88 SOYO
+11 89 DIT Technology Co Ltd
+11 90 iFound
+11 91 Aril Computer Company
+11 92 ASUS
+11 93 Shenzhen Ruiyingtong Technology Co
+11 94 HANA Micron
+11 95 RANSOR
+11 96 Axiado Corporation
+11 97 Tesla Corporation
+11 98 Pingtouge (Shanghai) Semiconductor Co
+11 99 S3Plus Technologies SA
+11 100 Integrated Silicon Solution Israel Ltd
+11 101 GreenWaves Technologies
+11 102 NUVIA Inc
+11 103 Guangzhou Shuvrwine Technology Co
+11 104 Shenzhen Hangshun Chip Technology
+11 105 Chengboliwei Electronic Business
+11 106 Kowin Memory Technology Co Ltd
+11 107 Euronet Technology Inc
+11 108 SCY
+11 109 Shenzhen Xinhongyusheng Electrical
+11 110 PICOCOM
+11 111 Shenzhen Toooogo Memory Technology
+11 112 VLSI Solution
+11 113 Costar Electronics Inc
+11 114 Shenzhen Huatop Technology Co Ltd
+11 115 Inspur Electronic Information Industry
+11 116 Shenzhen Boyuan Computer Technology
+11 117 Beijing Welldisk Electronics Co Ltd
+11 118 Suzhou EP Semicon Co Ltd
+11 119 Zhejiang Dahua Memory Technology
+11 120 Virtu Financial
+11 121 Datotek International Co Ltd
+11 122 Telecom and Microelectronics Industries
+11 123 Echo Technology Ltd
+11 124 APEX-INFO
+11 125 Yingpark
+11 126 Shenzhen Bigway Tech Co Ltd
+12 1 Beijing Haawking Technology Co Ltd
+12 2 Open HW Group
+12 3 JHICC
+12 4 ncoder AG
+12 5 ThinkTech Information Technology Co
+12 6 Shenzhen Chixingzhe Technology Co Ltd
+12 7 Skywalker
+12 8 Shenzhen Kaizhuoyue Electronics Co Ltd
+12 9 Shenzhen YC Storage Technology Co Ltd
+12 10 Shenzhen Chixingzhe Technology Co
+12 11 Wink Semiconductor (Shenzhen) Co Ltd
+12 12 AISTOR
+12 13 Palma Ceia SemiDesign
+12 14 EM Microelectronic-Marin SA
+12 15 Shenzhen Monarch Memory Technology

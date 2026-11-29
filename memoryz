@@ -9,6 +9,11 @@
 # kernel memory, PSI pressure, huge pages, overcommit policy, and OOM history.
 # Uses /proc/meminfo, /proc/pressure, ps, and /sys where available.
 #
+# Also decodes every module's Serial Presence Detect (SPD) EEPROM for the
+# exact hardware details: DDR4 vs DDR3, rated speed (2666 MT/s), the industry
+# designation (PC4-21300), timings (CL19-19-19-43), ranks, voltage,
+# manufacturer and part number — straight from sysfs, so no root is needed.
+#
 # Usage:
 #   ./memoryz                 # full probe
 #   ./memoryz --no-color      # plain output
@@ -68,6 +73,10 @@ while [[ $i -lt $# ]]; do
 DESCRIPTION
   Inspects physical memory, swap, caches/buffers, top memory consumers,
   kernel memory, PSI pressure, huge pages, overcommit policy, OOM history.
+  Plus the exact hardware details of every RAM module, read from its SPD
+  EEPROM with no root needed: DDR type (DDR3/DDR4/DDR5), rated speed
+  (2666 MT/s), industry designation (PC4-21300), timings (CL19-19-19-43),
+  ranks, voltage, manufacturer and part number.
 
 USAGE
   ./memoryz                 Full probe
@@ -86,6 +95,9 @@ OPTIONS
 ALTERNATIVE COMMANDS
   free -h                          Human-readable memory overview
   cat /proc/meminfo                Full kernel memory info
+  sudo dmidecode -t memory         DDR type/speed/slots + configured speed
+  decode-dimms                     Raw SPD dump per module (i2c-tools)
+  sudo lshw -class memory          Memory banks with speed (needs root)
   vmstat                           Virtual memory statistics
   top / htop                       Interactive process viewer
   smem -t -k -p                    Proportional/set-unique memory (PSS/USS)
@@ -113,6 +125,9 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh" 2>/dev/null || true
+# SPD decoder — exact DDR type/speed/timings per module (no root needed)
+# shellcheck source=lib/spd.sh
+source "$SCRIPT_DIR/lib/spd.sh" 2>/dev/null || true
 if [[ "${AI_VERDICT:-}" == "1" ]]; then
     # shellcheck source=lib/ai.sh
     source "$SCRIPT_DIR/lib/ai.sh" 2>/dev/null || true
@@ -239,6 +254,169 @@ if [[ $JSON_OUT -eq 0 ]] && (( MEMTOTAL_KB > 0 )); then
   printf "  "
   stacked_bar "$P_USED:$P_CACHE:$P_FREE" 40
   printf "  ${C_DIM}%d%% / %d%% / %d%%${C_RESET}\n" "$P_USED" "$P_CACHE" "$P_FREE"
+fi
+
+# ============================================================================
+# SECTION 1.5: Memory hardware — exact type, speed & per-DIMM detail
+# ----------------------------------------------------------------------------
+# Decodes every module's Serial Presence Detect (SPD) EEPROM from sysfs:
+# DDR generation, rated speed, PCx-y designation, timings, capacity,
+# manufacturer and part number — readable without root on most machines.
+# With root the DMI table is added: physical slot names and the speed the
+# modules are actually configured to run at.
+# ============================================================================
+section "MEMORY HARDWARE"
+
+SPD_FOUND=0
+SPD_TOTAL_MB=0
+SPD_MISMATCH=0
+SPD_PART_DIFF=0
+SPD_SAME_SIZE=1
+SPD_SIZE_FIRST=""
+SPD_TYPE=""; SPD_FORM=""; SPD_SPEED=""; SPD_CLK=""; SPD_PC=""; SPD_CAS=""
+SPD_CASLIST=""; SPD_VOLT=""; SPD_MFG=""; SPD_PART=""; SPD_RANKS=""; SPD_BUSBITS=""
+declare -a DIMM_ROWS=()
+
+if declare -f spd_eeproms >/dev/null 2>&1; then
+  while IFS= read -r SPD_EEP; do
+    [[ -n "$SPD_EEP" ]] || continue
+    SPD_REC=$(spd_decode "$SPD_EEP" 2>/dev/null) || continue
+    [[ "$SPD_REC" == *"ok=1"* ]] || continue
+
+    _t=$(spd_kv type "$SPD_REC");       _f=$(spd_kv form "$SPD_REC")
+    _s=$(spd_kv speed "$SPD_REC");      _c=$(spd_kv clock "$SPD_REC")
+    _p=$(spd_kv pc "$SPD_REC");         _cl=$(spd_kv cas "$SPD_REC")
+    _cll=$(spd_kv cas_list "$SPD_REC"); _sz=$(spd_kv size_mb "$SPD_REC")
+    _rk=$(spd_kv ranks "$SPD_REC");     _bb=$(spd_kv bus_bits "$SPD_REC")
+    _mg=$(spd_kv mfg "$SPD_REC");       _pt=$(spd_kv part "$SPD_REC")
+    _v=$(spd_kv voltage "$SPD_REC");    _ad=$(spd_kv addr "$SPD_REC")
+
+    SPD_FOUND=$((SPD_FOUND + 1))
+    SPD_TOTAL_MB=$((SPD_TOTAL_MB + ${_sz:-0}))
+    [[ -z "$SPD_TYPE"    ]] && SPD_TYPE="$_t"
+    [[ -z "$SPD_FORM"    ]] && SPD_FORM="$_f"
+    [[ -z "$SPD_SPEED"   ]] && SPD_SPEED="$_s"
+    [[ -z "$SPD_CLK"     ]] && SPD_CLK="$_c"
+    [[ -z "$SPD_PC"      ]] && SPD_PC="$_p"
+    [[ -z "$SPD_CAS"     ]] && SPD_CAS="$_cl"
+    [[ -z "$SPD_CASLIST" ]] && SPD_CASLIST="$_cll"
+    [[ -z "$SPD_VOLT"    ]] && SPD_VOLT="$_v"
+    [[ -z "$SPD_MFG"     ]] && SPD_MFG="$_mg"
+    [[ -z "$SPD_PART"    ]] && SPD_PART="$_pt"
+    [[ -z "$SPD_RANKS"   ]] && SPD_RANKS="$_rk"
+    [[ -z "$SPD_BUSBITS" ]] && SPD_BUSBITS="$_bb"
+    if [[ -z "$SPD_SIZE_FIRST" ]]; then
+      SPD_SIZE_FIRST="${_sz:-}"
+    elif [[ "$SPD_SIZE_FIRST" != "${_sz:-}" ]]; then
+      SPD_SAME_SIZE=0
+    fi
+    [[ "$_t" != "$SPD_TYPE" || "$_s" != "$SPD_SPEED" || "$_p" != "$SPD_PC" ]] \
+      && SPD_MISMATCH=$((SPD_MISMATCH + 1))
+    [[ "$_pt" != "$SPD_PART" ]] && SPD_PART_DIFF=$((SPD_PART_DIFF + 1))
+
+    _gb=$(awk -v m="${_sz:-0}" 'BEGIN{ if (m <= 0) printf "?"; else if (m % 1024 == 0) printf "%d", m/1024; else printf "%.1f", m/1024 }')
+    DIMM_ROWS+=("$(printf '%-6s %5s %-5s %10s %-11s %2s %-13s %-18s %s' \
+      "${_ad:-?}" "${_gb}G" "${_t:-?}" "${_s:+$_s MT/s}" "${_p:-?}" "${_rk:-?}" "${_cl:-?}" "${_mg:-—}" "${_pt:-—}")")
+  done < <(spd_eeproms)
+fi
+
+if (( SPD_FOUND > 0 )); then
+  subsec "Rated specification (SPD — read without root)"
+  emit "  ${C_DIM}%-16s${C_RESET} ${C_BOLD}%s${C_RESET} ${C_DIM}(%s)${C_RESET}\n" "Memory type" "$SPD_TYPE" "$SPD_FORM"
+  emit "  ${C_DIM}%-16s${C_RESET} ${C_BOLD}%s${C_RESET} MT/s ${C_DIM}(%s MHz clock)${C_RESET}\n" "Speed" "$SPD_SPEED" "$SPD_CLK"
+  emit "  ${C_DIM}%-16s${C_RESET} ${C_BOLD}%s${C_RESET}\n" "Designation" "$SPD_PC"
+  emit "  ${C_DIM}%-16s${C_RESET} CL%s ${C_DIM}(supported CL: %s)${C_RESET}\n" "Timings" "$SPD_CAS" "$SPD_CASLIST"
+  emit "  ${C_DIM}%-16s${C_RESET} %s\n" "Voltage" "${SPD_VOLT:-?}"
+  emit "  ${C_DIM}%-16s${C_RESET} %d module%s, %d GB (${SPD_TOTAL_MB} MB) ${C_DIM}(%s-bit bus, %s rank per module)${C_RESET}\n" \
+    "Installed" "$SPD_FOUND" "$([[ $SPD_FOUND -gt 1 ]] && echo s)" $((SPD_TOTAL_MB / 1024)) "$SPD_BUSBITS" "$SPD_RANKS"
+  emit "  ${C_DIM}%-16s${C_RESET} %s\n" "Manufacturer" "$SPD_MFG"
+  emit "  ${C_DIM}%-16s${C_RESET} %s\n" "Part number" "$SPD_PART"
+
+  if (( SPD_MISMATCH > 0 )); then
+    warn "Mixed memory kit: ${SPD_MISMATCH} of ${SPD_FOUND} modules differ in type/speed — the slowest stick sets the pace for all of them"
+  else
+    ok "All ${SPD_FOUND} modules match: ${SPD_TYPE} ${SPD_SPEED} MT/s ${SPD_PC} CL${SPD_CAS}"
+  fi
+  if (( SPD_PART_DIFF > 0 )); then
+    info "Mixed vendors/part numbers (${SPD_PART_DIFF} differ) — same rated spec, so no performance loss"
+  fi
+  if (( SPD_TOTAL_MB * 1024 < MEMTOTAL_KB )); then
+    warn "SPD reports ${SPD_TOTAL_MB} MB but the kernel sees $((MEMTOTAL_KB / 1024)) MB — a module may be unreadable"
+  else
+    info "SPD total ${SPD_TOTAL_MB} MB vs kernel MemTotal $((MEMTOTAL_KB / 1024)) MB (the difference is firmware/GPU reserved)"
+  fi
+
+  if [[ $JSON_OUT -eq 0 ]]; then
+    subsec "Per-module detail"
+    printf "  ${C_DIM}%-6s %5s %-5s %10s %-11s %2s %-13s %-18s %s${C_RESET}\n" \
+      "Slot" "Size" "Type" "Speed" "Designation" "RK" "Timings" "Manufacturer" "Part number"
+    printf "  ${C_DIM}%-6s %5s %-5s %10s %-11s %2s %-13s %-18s %s${C_RESET}\n" \
+      "------" "-----" "-----" "----------" "-----------" "--" "-------------" "--------------------" "--------------"
+    for _row in "${DIMM_ROWS[@]}"; do
+      printf "  %s\n" "$_row"
+    done
+    printf "  ${C_DIM}Slot = SMBus address; physical labels (DIMM_A1 …) need root${C_RESET}\n"
+  fi
+
+  # Physical slot names and the configured (running) speed live in the DMI
+  # table, which needs root
+  DMI_MEM=""
+  command -v dmidecode >/dev/null 2>&1 && DMI_MEM=$(dmidecode -t memory 2>/dev/null)
+  [[ "$DMI_MEM" == *"Memory Device"* ]] || DMI_MEM=""
+  if [[ -n "$DMI_MEM" ]]; then
+    subsec "DMI — running speed & physical slots (root)"
+    DMI_CONF=$(awk '/Configured Memory Speed/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
+    DMI_MAX=$(awk '/Maximum Capacity/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
+    DMI_DEV=$(awk '/Number Of Devices/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
+    DMI_ECC=$(awk '/Error Correction Type/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
+    [[ -n "$DMI_CONF" ]] && emit "  ${C_DIM}%-16s${C_RESET} ${C_BOLD}%s${C_RESET}\n" "Configured speed" "$DMI_CONF"
+    [[ -n "$DMI_MAX"  ]] && emit "  ${C_DIM}%-16s${C_RESET} %s${C_DIM} (array max)${C_RESET}\n" "Array capacity" "$DMI_MAX"
+    [[ -n "$DMI_DEV"  ]] && emit "  ${C_DIM}%-16s${C_RESET} %s slots\n" "DIMM slots" "$DMI_DEV"
+    [[ -n "$DMI_ECC"  ]] && emit "  ${C_DIM}%-16s${C_RESET} %s\n" "Error correction" "$DMI_ECC"
+  else
+    info "Physical slot names and the configured (running) speed need root — ${C_BOLD}sudo memoryz${C_RESET}"
+  fi
+
+  JSON_FIELDS+=("\"mem_type\":\"$SPD_TYPE\"")
+  JSON_FIELDS+=("\"mem_form\":\"$SPD_FORM\"")
+  JSON_FIELDS+=("\"mem_speed_mt\":${SPD_SPEED:-0}")
+  JSON_FIELDS+=("\"mem_clock_mhz\":${SPD_CLK:-0}")
+  JSON_FIELDS+=("\"mem_pc\":\"$SPD_PC\"")
+  JSON_FIELDS+=("\"mem_timings\":\"CL$SPD_CAS\"")
+  JSON_FIELDS+=("\"mem_voltage\":\"$SPD_VOLT\"")
+  JSON_FIELDS+=("\"mem_dimms\":$SPD_FOUND")
+  JSON_FIELDS+=("\"mem_dimm_mb\":$SPD_TOTAL_MB")
+  JSON_FIELDS+=("\"mem_mfg\":\"$SPD_MFG\"")
+  JSON_FIELDS+=("\"mem_part\":\"$SPD_PART\"")
+
+else
+  # No readable SPD — fall back to the DMI table (root), else say why
+  DMI_MEM=""
+  command -v dmidecode >/dev/null 2>&1 && DMI_MEM=$(dmidecode -t memory 2>/dev/null)
+  [[ "$DMI_MEM" == *"Memory Device"* ]] || DMI_MEM=""
+  if [[ -n "$DMI_MEM" ]]; then
+    subsec "Per-module detail (dmidecode, root)"
+    printf "  ${C_DIM}%-10s %-8s %-6s %-10s %-10s %-14s %s${C_RESET}\n" \
+      "Slot" "Size" "Type" "Speed" "Configured" "Manufacturer" "Part number"
+    printf "  ${C_DIM}%-10s %-8s %-6s %-10s %-10s %-14s %s${C_RESET}\n" \
+      "----------" "--------" "------" "----------" "----------" "--------------" "--------------"
+    awk '
+      /^Memory Device/ { if (on && sz !~ /No Module/) printf "  %-10s %-8s %-6s %-10s %-10s %-14s %s\n", loc, sz, typ, spd, cfg, mfg, part
+                         on=1; loc=""; sz=""; typ=""; spd=""; cfg=""; mfg=""; part=""; next }
+      on && /Size:/          { sub(/^[^:]*:[[:space:]]*/, ""); sz=$0 }
+      on && /Type:/ && !/Detail/ && !/Error/ { sub(/^[^:]*:[[:space:]]*/, ""); typ=$0 }
+      on && /Speed:/ && !/Configured/ { sub(/^[^:]*:[[:space:]]*/, ""); spd=$0 }
+      on && /Configured Memory Speed:/ { sub(/^[^:]*:[[:space:]]*/, ""); cfg=$0 }
+      on && /Manufacturer:/  { sub(/^[^:]*:[[:space:]]*/, ""); mfg=$0 }
+      on && /Part Number:/   { sub(/^[^:]*:[[:space:]]*/, ""); part=$0 }
+      on && /Locator:/ && !/Bank/ { sub(/^[^:]*:[[:space:]]*/, ""); loc=$0 }
+      END { if (on && sz !~ /No Module/) printf "  %-10s %-8s %-6s %-10s %-10s %-14s %s\n", loc, sz, typ, spd, cfg, mfg, part }
+    ' <<< "$DMI_MEM"
+    JSON_FIELDS+=("\"mem_source\":\"dmidecode\"")
+  else
+    info "No SPD EEPROMs readable and dmidecode needs root — run ${C_BOLD}sudo memoryz${C_RESET} for the exact DDR type, speed and part numbers"
+    JSON_FIELDS+=("\"mem_source\":\"none\"")
+  fi
 fi
 
 # ============================================================================
