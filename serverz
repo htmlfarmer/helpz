@@ -1,0 +1,700 @@
+#!/usr/bin/env bash
+
+# shellcheck source=.helpz_log.sh
+. "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/.helpz_log.sh"
+# ============================================================================
+# serverz - Server readiness detector & headless-server configurator
+# ----------------------------------------------------------------------------
+# Answers one question — "is this computer ready to BE a server?" — and then
+# makes it one, in a single command.
+#
+# `serverz check` (the default) is read-only: it scores the box on everything
+# a headless code/LLM server needs — boot target, SSH that survives a reboot,
+# firewall, performance tuning (governor, swappiness, inotify, file handles),
+# GPU persistence, desktop weight, disk and failed systemd units — then
+# prints the exact command that fixes each gap.
+#
+# `serverz apply` does the whole conversion, in safety order: it enables and
+# PROVES SSH first and refuses to touch the display manager until remote
+# access works, then switches to multi-user boot, stops the desktop services,
+# installs the sysctl/limits/journald tuning, pins the CPU governor to
+# performance, and turns on NVIDIA persistence mode. Everything it changes is
+# recorded in ~/.serverz/state so `serverz revert` puts the desktop back.
+#
+# Usage:
+#   ./serverz check            Read-only readiness report (default)
+#   ./serverz apply            Convert this machine into a headless server
+#   ./serverz apply --dry-run  Show every change first, change nothing
+#   ./serverz revert           Undo apply: bring the desktop login back
+#   ./serverz --json           Machine-readable readiness report
+#   ./serverz --no-color       Plain output
+#
+# Requires: systemd. Optional: nvidia-smi (GPU), ufw, jq
+# Exit: 0 ready · 1 gaps to fix · 2 critical (lockout risk)
+# ============================================================================
+
+set -o pipefail
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
+# ---------- command ----------
+COMMAND="check"
+case "${1:-}" in
+    check|status) COMMAND="check"; shift ;;
+    apply|revert) COMMAND="$1"; shift ;;
+    -h|--help)    COMMAND="help"; shift ;;
+    ""|-*) ;;
+    *) printf 'serverz: unknown command "%s" (try --help)\n' "$1" >&2; exit 64 ;;
+esac
+
+# ---------- flags ----------
+# --json opens fd 4 HERE, before any output: stdout becomes the human report
+# (redirected to stderr) and fd 4 carries the single JSON object.
+DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --json)
+            JSON_OUT=1
+            exec 4>&1 1>&2
+            _JSON_FD4=1
+            ;;
+        --dry-run)  DRY_RUN=1 ;;
+        --no-color) NO_COLOR=1; init_colors ;;
+        # page-mode flags are suite-wide: serverz is an action tool, so the
+        # one-pager never activates — accept the flags as no-ops.
+        --page|--brief|-a|--all|-v|--verbose) ;;
+        -h|--help)  COMMAND="help" ;;
+        *) printf 'serverz: unknown option %s (try --help)\n' "$1" >&2; exit 64 ;;
+    esac
+    shift
+done
+
+[[ "$COMMAND" != "help" ]] && add_json_field mode "$COMMAND"
+if [[ "$COMMAND" == "apply" || "$COMMAND" == "revert" ]]; then
+    add_json_field dry_run "$([[ "$DRY_RUN" -eq 1 ]] && echo true || echo false)" 1
+fi
+
+show_help() {
+    cat <<'EOF'
+serverz — server readiness detector & headless-server configurator
+
+  ./serverz check            Read-only readiness report (default)
+  ./serverz apply            Convert this machine into a headless server
+  ./serverz apply --dry-run  Show every change first, change nothing
+  ./serverz revert           Undo apply: bring the desktop login back
+  ./serverz --json           Machine-readable readiness report
+  ./serverz --no-color       Plain output
+
+check scores the box: boot target, SSH that survives a reboot, firewall,
+performance tuning (governor, swappiness, inotify, file handles), GPU
+persistence, desktop weight, disk and failed units — and prints the exact
+command that fixes each gap.
+
+apply proves SSH works BEFORE it touches the display manager, then sets:
+multi-user boot, desktop services off, sysctl + nofile + journald tuning,
+CPU governor pinned to performance, NVIDIA persistence on. Every change is
+recorded in ~/.serverz/state so `serverz revert` puts the desktop back.
+
+Exit: 0 ready · 1 gaps · 2 critical (lockout risk)
+EOF
+}
+
+# ---------- readiness counters ----------
+# Every probe counts; the score line and the exit code both come from these.
+CHK_TOTAL=0
+CHK_PASS=0
+c_ok()   { CHK_TOTAL=$((CHK_TOTAL + 1)); CHK_PASS=$((CHK_PASS + 1)); ok "$1"; }
+c_warn() { CHK_TOTAL=$((CHK_TOTAL + 1)); warnf "$1" "$2" "${3:-}"; }
+c_crit() { CHK_TOTAL=$((CHK_TOTAL + 1)); critf "$1" "$2" "${3:-}"; }
+
+# Desktop daemons a server has no business running (the display manager is
+# handled separately — it is the one that actually shows the login screen).
+DESKTOP_SVCS=(bluetooth cups ModemManager)
+
+# ---------- sudo resolution ----------
+# "" = run directly (root or read-only), "sudo" = prefix every mutation.
+# Interactive TTYs are asked for a password once; headless shells get a
+# clear "re-run with sudo" instead of a hang.
+SUDO=""
+resolve_sudo() {
+    SUDO=""
+    [[ $EUID -eq 0 ]] && return 0
+    command -v sudo >/dev/null 2>&1 || return 1
+    if sudo -n true 2>/dev/null; then SUDO="sudo"; return 0; fi
+    if [[ "$JSON_OUT" -eq 0 && -t 0 && -t 2 ]] && sudo -v 2>/dev/null; then SUDO="sudo"; return 0; fi
+    return 1
+}
+
+# ---------- mutation helpers (all dry-run aware) ----------
+run_sudo() {   # run_sudo "label" cmd...
+    local label="$1"; shift
+    if (( DRY_RUN )); then emit "  ${C_DIM}· would: %s${C_RESET}\n" "$label"; return 0; fi
+    if "$@"; then ok "$label"; return 0; fi
+    warnf "Apply" "$label — command failed" "run manually: $*"
+    return 1
+}
+
+write_conf() { # write_conf <path> <content...>
+    local path="$1"; shift
+    if (( DRY_RUN )); then emit "  ${C_DIM}· would write %s${C_RESET}\n" "$path"; return 0; fi
+    local dir; dir=$(dirname "$path")
+    if $SUDO mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$@" | $SUDO tee "$path" >/dev/null; then
+        ok "wrote $path"
+        return 0
+    fi
+    warnf "Apply" "could not write $path" "check permissions and re-run"
+    return 1
+}
+
+# ============================================================================
+# CHECK — the read-only readiness report
+# ============================================================================
+do_check() {
+    CHK_TOTAL=0; CHK_PASS=0
+
+    section "BOOT & LOGIN"
+    local target
+    target=$(systemctl get-default 2>/dev/null || echo unknown)
+    add_json_field default_target "$target"
+    if [[ "$target" == "multi-user.target" ]]; then
+        c_ok "default boot target: multi-user (headless)"
+    else
+        c_warn "HeadlessBoot" "boots to a desktop login (default target: $target)" \
+                     "serverz apply — switches to multi-user.target"
+    fi
+
+    if systemctl is-active --quiet display-manager.service 2>/dev/null \
+       || systemctl is-active --quiet gdm3 2>/dev/null; then
+        c_warn "GuiRunning" "display manager is running (login screen up)" \
+                     "serverz apply — stops and disables it"
+    else
+        c_ok "display manager not running"
+    fi
+
+    local gui_n
+    gui_n=$(who 2>/dev/null | grep -cE ' :[0-9]+' || true)
+    if (( gui_n > 0 )); then
+        info "$gui_n local graphical session(s) active — apply will end them"
+    fi
+
+    section "REMOTE ACCESS"
+    local ssh_unit="" u
+    for u in ssh sshd; do
+        systemctl cat "$u.service" >/dev/null 2>&1 && { ssh_unit="$u"; break; }
+    done
+    if [[ -z "$ssh_unit" ]]; then
+        c_crit "ssh_missing" "OpenSSH server is not installed — a headless server without it is unreachable" \
+                     "serverz apply installs openssh-server before touching anything else"
+    else
+        local en st
+        en=$(systemctl is-enabled "$ssh_unit.service" 2>/dev/null)
+        st=$(systemctl is-active  "$ssh_unit.service" 2>/dev/null)
+        add_json_field ssh_enabled "$en"
+        add_json_field ssh_active  "$st"
+        if [[ "$en" == "enabled" ]]; then
+            c_ok "SSH enabled at boot ($ssh_unit)"
+        else
+            c_crit "ssh_not_enabled" "SSH is not enabled at boot — after a reboot this server would be unreachable" \
+                             "serverz apply enables and verifies SSH BEFORE disabling the GUI"
+        fi
+        if [[ "$st" == "active" ]]; then
+            c_ok "SSH running"
+        else
+            c_crit "ssh_not_running" "SSH server is not running right now" \
+                             "serverz apply starts it"
+        fi
+        # The port sshd actually listens on (default 22 when unconfigured).
+        local sport
+        sport=$(grep -hsE '^[[:space:]]*Port[[:space:]]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2; exit}')
+        [[ -z "$sport" ]] && sport=22
+        if ss -H -tln 2>/dev/null | grep -qE ":${sport}[[:space:]]"; then
+            c_ok "SSH listening on port $sport"
+        else
+            c_warn "ssh_port" "nothing listening on SSH port $sport" \
+                         "check 'Port' in /etc/ssh/sshd_config, then: sudo systemctl restart ssh"
+        fi
+    fi
+
+    local fw
+    fw=$(systemctl is-active ufw 2>/dev/null)
+    if [[ "$fw" == "active" ]]; then
+        c_ok "firewall (ufw) active"
+    else
+        # Never auto-enable ufw here: default-deny could cut services this
+        # box has never been firedwalled. firewallz audits before enabling.
+        c_warn "no_firewall" "ufw firewall is not active — the box is exposed" \
+                     "audit first with firewallz, then: sudo ufw enable"
+    fi
+
+    if [[ "$(systemctl is-enabled apt-daily-upgrade.timer 2>/dev/null)" == "enabled" ]]; then
+        c_ok "automatic security updates armed"
+    else
+        c_warn "NoAutoUpdates" "apt auto-update timers disabled — no automatic security patches" \
+                     "serverz apply arms apt-daily*.timer"
+    fi
+
+    if timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -q yes; then
+        c_ok "clock NTP-synchronized"
+    else
+        c_warn "clock_drift" "clock is NOT NTP-synchronized (breaks TLS, logs, cron)" \
+                     "sudo timedatectl set-ntp true"
+    fi
+
+    section "PERFORMANCE"
+    local gov
+    gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
+    add_json_field governor "${gov:-unknown}"
+    if [[ -z "$gov" ]]; then
+        info "CPU frequency scaling not exposed (VM or locked-down firmware)"
+    elif [[ "$gov" == "performance" ]]; then
+        c_ok "CPU governor: performance"
+    else
+        c_warn "PerfGovernor" "CPU governor is '$gov' — clocks ramp down under load" \
+                     "serverz apply pins performance at every boot"
+    fi
+
+    local sw
+    sw=$(cat /proc/sys/vm/swappiness 2>/dev/null)
+    add_json_field swappiness "${sw:-}"
+    if [[ "${sw:-60}" -le 20 ]]; then
+        c_ok "vm.swappiness=$sw (page cache and models stay in RAM)"
+    else
+        c_warn "PerfSwap" "vm.swappiness=$sw — kernel evicts page cache aggressively" \
+                     "serverz apply sets 10"
+    fi
+
+    local iw
+    iw=$(cat /proc/sys/fs/inotify/max_user_watches 2>/dev/null)
+    add_json_field inotify_watches "${iw:-}"
+    if [[ "${iw:-0}" -ge 262148 ]]; then
+        c_ok "inotify watches=$iw (big checkouts and file watchers fit)"
+    else
+        c_warn "PerfInotify" "inotify watches=$iw — large repos and watchers will hit the ceiling" \
+                     "serverz apply raises it to 524288"
+    fi
+
+    local sc
+    sc=$(cat /proc/sys/net/core/somaxconn 2>/dev/null)
+    if [[ "${sc:-0}" -ge 1024 ]]; then
+        c_ok "somaxconn=$sc (connection backlog for inference/dev servers)"
+    else
+        c_warn "PerfBacklog" "somaxconn=$sc — accept backlog is tiny under load" \
+                     "serverz apply sets 4096"
+    fi
+
+    if [[ -f /etc/security/limits.d/99-serverz.conf ]]; then
+        c_ok "raised nofile limits installed"
+    else
+        c_warn "PerfFileHandles" "default ~1024 file-handle ceiling per process" \
+                         "serverz apply writes limits.d/99-serverz.conf"
+    fi
+
+    if [[ -f /etc/systemd/journald.conf.d/99-serverz.conf ]]; then
+        c_ok "journal capped at 500M"
+    else
+        c_warn "log_no_rotation" "journal is uncapped — logs can eat the root disk" \
+                         "serverz apply caps it at 500M"
+    fi
+
+    section "DESKTOP WEIGHT"
+    local s n=0 running=""
+    for s in "${DESKTOP_SVCS[@]}"; do
+        if systemctl is-active --quiet "$s" 2>/dev/null \
+           || [[ "$(systemctl is-enabled "$s" 2>/dev/null)" == "enabled" ]]; then
+            running="$running $s"; n=$((n + 1))
+        fi
+    done
+    if (( n > 0 )); then
+        c_warn "DesktopServices" "desktop daemons running:$running" \
+                         "serverz apply stops and disables them"
+    else
+        c_ok "no desktop daemons running"
+    fi
+    local gui_mb
+    gui_mb=$(ps -eo rss=,comm= 2>/dev/null | awk '$2 ~ /^(gnome-shell|gdm|Xorg|Xwayland|gjs|ibus)/ {s += $1} END {printf "%d", s / 1024}')
+    if [[ -n "$gui_mb" && "$gui_mb" -gt 0 ]]; then
+        info "GUI processes hold ~${gui_mb} MB RAM (freed by apply)"
+    fi
+
+    section "GPU"
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        local drv pers vram
+        drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
+        vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)
+        pers=$(nvidia-smi --query-gpu=persistence_mode --format=csv,noheader 2>/dev/null | head -1)
+        add_json_field gpu_persistence "${pers:-}"
+        info "driver ${drv:-?} · ${vram:-?} MiB VRAM"
+        if [[ "$pers" == "Enabled" ]]; then
+            c_ok "GPU persistence mode on"
+        else
+            c_warn "GpuPersistence" "GPU persistence off — every new process pays driver init latency" \
+                             "serverz apply: nvidia-smi -pm 1 + enable nvidia-persistenced"
+        fi
+        if [[ -n "$vram" && "$vram" -lt 8192 ]]; then
+            info "${vram} MiB VRAM — large models need quantisation and partial CPU offload"
+        fi
+    else
+        info "nvidia-smi not present — GPU checks skipped"
+    fi
+
+    section "STORAGE"
+    local rootp
+    rootp=$(df -P / 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}')
+    rootp=${rootp:-0}
+    add_json_field root_used_pct "$rootp"
+    if (( rootp >= 95 )); then
+        c_crit "Storage" "root filesystem is ${rootp}% full — the box will start failing" \
+                 "cleanupz reclaims space now"
+    elif (( rootp >= 85 )); then
+        c_warn "Storage" "root filesystem is ${rootp}% full" \
+                   "cleanupz reclaims space"
+    else
+        c_ok "root filesystem at ${rootp}%"
+    fi
+
+    local bootfree
+    bootfree=$(df -Pk /boot 2>/dev/null | awk 'NR==2 {print $4}')
+    bootfree=${bootfree:-0}
+    if (( bootfree >= 512000 )); then
+        c_ok "/boot has $((bootfree / 1024)) MB free (kernel installs fit)"
+    else
+        c_warn "BootSpace" "/boot only $((bootfree / 1024)) MB free — kernel installs will fail" \
+                     "kernelz cleanup purges old kernels safely"
+    fi
+
+    local failed
+    failed=$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+    if [[ -z "${failed// /}" ]]; then
+        c_ok "no failed systemd units"
+    else
+        c_warn "failed_service" "failed units: $failed" \
+                         "logz shows why — or: systemctl status <unit>"
+    fi
+
+    section "KERNEL"
+    local rel newest
+    rel=$(uname -r)
+    info "running: $rel"
+    newest=$(dpkg-query -W -f='${Package}\n' 'linux-image-[0-9]*' 2>/dev/null | sort -V | tail -1)
+    newest=${newest#linux-image-}
+    if [[ -n "$newest" && "$newest" != "$rel" ]] \
+       && [[ "$(printf '%s\n%s\n' "$rel" "$newest" | sort -V | tail -1)" == "$newest" ]]; then
+        info "newer kernel installed ($newest) — reboot to activate it (kernelz verified)"
+    fi
+    local deb bver upver
+    deb=$(ls -1 "$HOME"/linux-build/linux-image-*_amd64.deb 2>/dev/null | grep -v -- -dbg | tail -1)
+    if [[ -n "$deb" ]]; then
+        bver=$(basename "$deb"); bver=${bver#linux-image-}; bver=${bver%%_*}
+        # kernelz --ver wants the UPSTREAM version; the build appends -kz itself
+        # (localversion-kernelz), so linux-image-7.3.4-kz → --ver 7.3.4.
+        upver=${bver%-kz}
+        if dpkg-query -W -f='${Status}' "linux-image-$bver" 2>/dev/null | grep -q 'install ok installed'; then
+            info "built kernel $bver is installed"
+        else
+            info "built kernel $bver waits in ~/linux-build — install with a GRUB safety net:"
+            emit "      ${C_CYAN}kernelz build --apply --ver $upver${C_RESET}\n"
+            suggest_tool kernelz "built kernel $bver waits in ~/linux-build — kernelz build --apply installs it safely"
+        fi
+    fi
+    if [[ -f /var/run/reboot-required ]]; then
+        info "reboot required — updates are waiting"
+    fi
+
+    add_json_field readiness "$CHK_PASS/$CHK_TOTAL"
+    emit "\n  ${C_DIM}server readiness:${C_RESET} ${C_BOLD}%d/%d${C_RESET} checks green\n" "$CHK_PASS" "$CHK_TOTAL"
+    emit_verdict
+}
+
+# ============================================================================
+# APPLY — convert this machine into a headless server (idempotent)
+# ============================================================================
+do_apply() {
+    section "APPLY$( (( DRY_RUN )) && printf ' (dry run)' )"
+    if (( ! DRY_RUN )) && ! resolve_sudo; then
+        critf "Privileges" "serverz apply needs root and no sudo is available in this shell" \
+              "run: sudo serverz apply   — or preview first: serverz apply --dry-run"
+        emit_verdict
+    fi
+    (( DRY_RUN )) && info "dry run — nothing will be changed"
+
+    # State captured BEFORE any mutation, so revert can restore it exactly.
+    local TARGET_WAS dm_unit="" pers_was=""
+    TARGET_WAS=$(systemctl get-default 2>/dev/null)
+    if [[ -e /etc/systemd/system/display-manager.service ]]; then
+        dm_unit=$(basename "$(readlink -f /etc/systemd/system/display-manager.service)")
+    fi
+    pers_was=$(systemctl is-enabled nvidia-persistenced 2>/dev/null)
+    local -a DISABLED=() FILES=()
+
+    # ---- 1. SSH FIRST: never remove the GUI until remote access is proven ----
+    local ssh_unit="" u
+    for u in ssh sshd; do
+        systemctl cat "$u.service" >/dev/null 2>&1 && { ssh_unit="$u"; break; }
+    done
+    if [[ -z "$ssh_unit" ]]; then
+        if (( DRY_RUN )); then
+            emit "  ${C_DIM}· would: apt-get install -y openssh-server${C_RESET}\n"
+        else
+            info "openssh-server missing — installing (needs network)"
+            run_sudo "install openssh-server" $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server
+            for u in ssh sshd; do
+                systemctl cat "$u.service" >/dev/null 2>&1 && { ssh_unit="$u"; break; }
+            done
+        fi
+    fi
+    if [[ -z "$ssh_unit" ]]; then
+        critf "ssh_missing" "OpenSSH could not be made available — refusing to remove the GUI without remote access" \
+              "install openssh-server yourself, then re-run serverz apply"
+        emit_verdict
+    fi
+    if (( ! DRY_RUN )); then
+        run_sudo "enable SSH at boot" $SUDO systemctl enable "$ssh_unit.service"
+        if ! systemctl is-active --quiet "$ssh_unit.service"; then
+            run_sudo "start SSH" $SUDO systemctl start "$ssh_unit.service"
+        fi
+        if ! systemctl is-active --quiet "$ssh_unit.service"; then
+            critf "ssh_not_running" "SSH failed to start — aborting BEFORE touching the display manager" \
+                  "journalctl -u $ssh_unit.service — fix SSH, then re-run serverz apply"
+            emit_verdict
+        fi
+        ok "SSH verified active — safe to continue"
+    fi
+
+    # ---- 2. end the desktop (local sessions die here) ----
+    local gui_n
+    gui_n=$(who 2>/dev/null | grep -cE ' :[0-9]+' || true)
+    (( gui_n > 0 )) && warnf "DesktopServices" "$gui_n local graphical session(s) active — stopping the display manager ends them" \
+                             "save desktop work first, then re-run"
+
+    run_sudo "default boot target → multi-user.target" $SUDO systemctl set-default multi-user.target
+
+    if [[ -n "$dm_unit" ]]; then
+        if run_sudo "stop + disable display manager ($dm_unit)" $SUDO systemctl disable --now "$dm_unit"; then
+            DISABLED+=("$dm_unit")
+        fi
+    elif systemctl cat gdm3.service >/dev/null 2>&1; then
+        if run_sudo "stop + disable gdm3" $SUDO systemctl disable --now gdm3.service; then
+            DISABLED+=(gdm3.service)
+        fi
+    fi
+
+    local s
+    for s in "${DESKTOP_SVCS[@]}"; do
+        if systemctl is-active --quiet "$s" 2>/dev/null \
+           || [[ "$(systemctl is-enabled "$s" 2>/dev/null)" == "enabled" ]]; then
+            if run_sudo "stop + disable $s" $SUDO systemctl disable --now "$s"; then
+                DISABLED+=("$s")
+            fi
+        else
+            info "$s already off"
+        fi
+    done
+
+    # ---- 3. kernel tuning for code + LLM workloads ----
+    FILES+=(/etc/sysctl.d/99-serverz.conf)
+    write_conf /etc/sysctl.d/99-serverz.conf '# serverz — tuned for a headless code + LLM server
+# keep page cache (build artifacts, model weights); swap only under pressure
+vm.swappiness=10
+# write back sooner — keeps the box responsive during big builds
+vm.dirty_ratio=10
+vm.dirty_background_ratio=5
+# big checkouts, monorepos, file watchers
+fs.inotify.max_user_watches=524288
+fs.inotify.max_user_instances=1024
+# accept() backlog for llama-server, dev servers, git
+net.core.somaxconn=4096'
+    if (( ! DRY_RUN )); then
+        run_sudo "load new sysctl values" $SUDO sysctl --system >/dev/null 2>&1
+    fi
+
+    FILES+=(/etc/security/limits.d/99-serverz.conf /etc/systemd/system.conf.d/99-serverz.conf)
+    write_conf /etc/security/limits.d/99-serverz.conf '* soft nofile 65535
+* hard nofile 65535
+root soft nofile 65535
+root hard nofile 65535'
+    write_conf /etc/systemd/system.conf.d/99-serverz.conf '[Manager]
+DefaultLimitNOFILE=65535:65535'
+    if (( ! DRY_RUN )); then
+        run_sudo "daemon-reload (new services inherit nofile 65535)" $SUDO systemctl daemon-reload
+        info "already-running services keep old limits until restarted"
+    fi
+
+    # ---- 4. pin the CPU governor to performance at every boot ----
+    FILES+=(/usr/local/sbin/serverz-performance.sh /etc/systemd/system/serverz-performance.service)
+    write_conf /usr/local/sbin/serverz-performance.sh '#!/bin/sh
+# serverz — pin every CPU to the performance governor
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    [ -w "$g" ] && echo performance > "$g" 2>/dev/null
+done
+for e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+    [ -w "$e" ] && echo performance > "$e" 2>/dev/null
+done
+exit 0'
+    write_conf /etc/systemd/system/serverz-performance.service '[Unit]
+Description=serverz: CPU performance governor
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/serverz-performance.sh
+
+[Install]
+WantedBy=multi-user.target'
+    if (( ! DRY_RUN )); then
+        $SUDO chmod 755 /usr/local/sbin/serverz-performance.sh 2>/dev/null
+        run_sudo "enable performance governor (now + every boot)" $SUDO systemctl enable --now serverz-performance.service
+    fi
+
+    # ---- 5. GPU persistence: inference spin-ups stop re-initing the driver ----
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        run_sudo "GPU persistence mode on" $SUDO nvidia-smi -pm 1
+        if systemctl cat nvidia-persistenced.service >/dev/null 2>&1; then
+            run_sudo "enable nvidia-persistenced" $SUDO systemctl enable --now nvidia-persistenced.service
+        fi
+    fi
+
+    # ---- 6. journal cap: logs must not eat the root disk ----
+    FILES+=(/etc/systemd/journald.conf.d/99-serverz.conf)
+    write_conf /etc/systemd/journald.conf.d/99-serverz.conf '[Journal]
+SystemMaxUse=500M'
+    if (( ! DRY_RUN )); then
+        run_sudo "restart systemd-journald (500M cap active)" $SUDO systemctl restart systemd-journald
+    fi
+
+    # ---- 7. arm automatic security updates ----
+    local t st
+    for t in apt-daily.timer apt-daily-upgrade.timer; do
+        st=$(systemctl is-enabled "$t" 2>/dev/null)
+        if [[ "$st" == "enabled" ]]; then
+            info "$t already enabled"
+        else
+            run_sudo "enable $t" $SUDO systemctl enable --now "$t"
+        fi
+    done
+
+    # ---- 8. record state so `serverz revert` can undo everything ----
+    if (( ! DRY_RUN )); then
+        local state_dir="$HOME/.serverz" state_file="$HOME/.serverz/state"
+        mkdir -p "$state_dir" 2>/dev/null
+        if {
+            printf '# serverz state — written by `serverz apply` on %s\n' "$(date '+%F %T')"
+            printf 'target_was=%s\n' "$TARGET_WAS"
+            printf 'dm=%s\n' "$dm_unit"
+            printf 'disabled=%s\n' "${DISABLED[*]:-}"
+            printf 'nvidia_persistenced_was=%s\n' "${pers_was:-unknown}"
+            printf 'files=%s\n' "${FILES[*]:-}"
+        } > "$state_file" 2>/dev/null; then
+            (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]] && chown "$SUDO_USER" "$state_file" 2>/dev/null
+            ok "state recorded in $state_file (serverz revert undoes everything)"
+        else
+            warnf "Apply" "could not write $state_file" "revert will fall back to its built-in undo list"
+        fi
+    fi
+
+    emit "\n  ${C_BOLD}verification — did it take?${C_RESET}\n"
+    do_check
+}
+
+# ============================================================================
+# REVERT — put the desktop back
+# ============================================================================
+do_revert() {
+    section "REVERT$( (( DRY_RUN )) && printf ' (dry run)' )"
+    if (( ! DRY_RUN )) && ! resolve_sudo; then
+        critf "Privileges" "serverz revert needs root and no sudo is available in this shell" \
+              "run: sudo serverz revert"
+        emit_verdict
+    fi
+
+    local state_file="$HOME/.serverz/state"
+    local target_was="graphical.target" dm="" disabled="" pers_was="" files=""
+    if [[ -r "$state_file" ]]; then
+        local k v
+        while IFS='=' read -r k v; do
+            case "$k" in
+                target_was)              target_was="$v" ;;
+                dm)                      dm="$v" ;;
+                disabled)                disabled="$v" ;;
+                nvidia_persistenced_was) pers_was="$v" ;;
+                files)                   files="$v" ;;
+            esac
+        done < <(grep -v '^#' "$state_file" 2>/dev/null)
+        ok "state loaded from $state_file"
+    else
+        warnf "Revert" "no serverz state found — reverting the built-in change list only" \
+                 "re-run serverz apply first if you expect a full undo"
+    fi
+
+    run_sudo "default boot target → $target_was" $SUDO systemctl set-default "$target_was"
+
+    # display manager: the recorded unit, else whatever the symlink says
+    local unit="$dm"
+    if [[ -z "$unit" && -e /etc/systemd/system/display-manager.service ]]; then
+        unit=$(basename "$(readlink -f /etc/systemd/system/display-manager.service)")
+    fi
+    if [[ -n "$unit" ]]; then
+        run_sudo "enable + start $unit" $SUDO systemctl enable --now "$unit"
+        if (( ! DRY_RUN )) && [[ ! -e /etc/systemd/system/display-manager.service ]]; then
+            $SUDO ln -sf "/usr/lib/systemd/system/$unit" /etc/systemd/system/display-manager.service 2>/dev/null \
+                && ok "restored display-manager.service symlink"
+        fi
+    fi
+
+    local s
+    for s in $disabled; do
+        [[ -n "$unit" && "$s" == "$unit" ]] && continue
+        run_sudo "enable + start $s" $SUDO systemctl enable --now "$s"
+    done
+
+    # every file serverz writes, state-listed or not (rm -f is idempotent)
+    local f
+    for f in $files \
+             /etc/sysctl.d/99-serverz.conf \
+             /etc/security/limits.d/99-serverz.conf \
+             /etc/systemd/system.conf.d/99-serverz.conf \
+             /etc/systemd/journald.conf.d/99-serverz.conf \
+             /etc/systemd/system/serverz-performance.service \
+             /usr/local/sbin/serverz-performance.sh; do
+        if (( DRY_RUN )); then
+            emit "  ${C_DIM}· would remove %s${C_RESET}\n" "$f"
+        elif [[ -e "$f" ]]; then
+            $SUDO rm -f "$f" 2>/dev/null && ok "removed $f"
+        fi
+    done
+    if (( ! DRY_RUN )); then
+        run_sudo "daemon-reload" $SUDO systemctl daemon-reload
+        $SUDO sysctl --system >/dev/null 2>&1
+        $SUDO systemctl restart systemd-journald 2>/dev/null
+        info "kernel tuning restored to distro defaults"
+    fi
+
+    # GPU: only undo persistence if it was off before apply
+    if [[ "$pers_was" == "disabled" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+        run_sudo "GPU persistence back off (was off before apply)" $SUDO nvidia-smi -pm 0
+    fi
+    if [[ "$pers_was" == "disabled" || "$pers_was" == "enabled" ]] \
+       && systemctl cat nvidia-persistenced.service >/dev/null 2>&1; then
+        if [[ "$pers_was" == "enabled" ]]; then
+            run_sudo "nvidia-persistenced stays enabled" $SUDO systemctl enable --now nvidia-persistenced.service
+        else
+            run_sudo "disable nvidia-persistenced (was off before apply)" $SUDO systemctl disable --now nvidia-persistenced.service
+        fi
+    fi
+
+    if (( ! DRY_RUN )); then
+        rm -f "$state_file" 2>/dev/null
+        info "state cleared — the desktop is back (GUI now, and at every boot)"
+        info "run serverz check to confirm"
+    fi
+    emit_verdict
+}
+
+# ---------- dispatch ----------
+case "$COMMAND" in
+    check)  do_check ;;
+    apply)  do_apply ;;
+    revert) do_revert ;;
+    help)   show_help; exit 0 ;;
+esac

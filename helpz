@@ -579,6 +579,7 @@ SYMPTOM_INDEX=(
   "Wi-Fi signal is weak or slow|wifiz networkz|signal weak slow congestion channel rfkill wifi-speed wlan"
   "Which ports are open|portz|port listening exposed open-port firewall"
   "Is my machine secure|securityz sshauditz|security audit vulnerab safe hack"
+  "Turn this computer into a server|serverz|server headless no desktop dedicated convert to server"
   "Suspicious login activity|loginz abusez|login brute-force suspicious intrusion breach"
   "Leaked credentials or passwords|secretz|password credential secret leaked token api-key"
   "What hardware do I have|specz|hardware specs motherboard bios"

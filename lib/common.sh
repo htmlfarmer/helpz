@@ -688,6 +688,11 @@ declare -A SUGGESTION_CATALOG=(
     ["ssh_dsa_key"]="DSA keys are deprecated and disabled in modern OpenSSH. Generate Ed25519: 'ssh-keygen -t ed25519', distribute, and remove DSA entries from authorized_keys."
     ["ssh_pubkey_auth_disabled"]="Set 'PubkeyAuthentication yes' in /etc/ssh/sshd_config and reload. Useful for keys-only deployments."
 
+    # --- Server conversion (serverz) ---
+    ["ssh_not_enabled"]="A headless box with SSH disabled at boot is unreachable after a reboot. Fix: 'sudo systemctl enable ssh' — or run 'serverz apply', which enables and VERIFIES SSH before it touches the display manager, so you can never lock yourself out."
+    ["ssh_not_running"]="SSH is installed but not running, so there is no remote path to this machine. Fix: 'sudo systemctl start ssh' (or 'serverz apply', which starts and verifies it before disabling the GUI). Check 'systemctl status ssh' if it refuses to start."
+    ["ssh_missing"]="OpenSSH server is not installed — a server without it can only be managed at the physical console. Fix: 'sudo apt install openssh-server', then 'sudo systemctl enable --now ssh'. 'serverz apply' does this for you as its FIRST step, before any desktop removal."
+
     # --- Hardening / Sysctl ---
     ["shadow_perms"]="Run 'sudo chown root:shadow /etc/shadow /etc/gshadow && sudo chmod 640 /etc/shadow /etc/gshadow'. World-readable shadow enables offline cracking."
     ["aslr_disabled"]="ASLR = 0 disables exploit mitigations. 'echo kernel.randomize_va_space=2 | sudo tee /etc/sysctl.d/99-aslr.conf && sudo sysctl -p'. Reboot recommended for full coverage."
@@ -873,6 +878,21 @@ declare -A NEXT_TOOL_MAP=(
     ["Segfault"]="debugz|segfault/core dumps — debugz inspects crashing binaries"
     ["DesktopCrash"]="logz|desktop/display crashed — logz shows the app error stream"
     ["PkgChange"]="crashz|package updates correlate with crashes — crashz ranks the evidence"
+    # server conversion — every gap these name is closed by one command
+    ["HeadlessBoot"]="serverz apply|boots to a desktop — serverz switches it to multi-user headless boot"
+    ["GuiRunning"]="serverz apply|display manager running — serverz stops and disables it"
+    ["ssh_not_enabled"]="serverz apply|SSH won't survive a reboot — serverz enables and verifies it first"
+    ["ssh_not_running"]="serverz apply|SSH is down — serverz starts it before touching the GUI"
+    ["ssh_missing"]="serverz apply|no OpenSSH installed — serverz installs it as step one"
+    ["NoAutoUpdates"]="serverz apply|auto security updates off — serverz arms the apt timers"
+    ["PerfGovernor"]="serverz apply|CPU governor powersave — serverz pins performance at every boot"
+    ["PerfSwap"]="serverz apply|swappiness too high — serverz sets it to 10 for a code/LLM box"
+    ["PerfInotify"]="serverz apply|inotify watch ceiling too low — serverz raises it to 524288"
+    ["PerfBacklog"]="serverz apply|connection backlog tiny — serverz raises somaxconn to 4096"
+    ["PerfFileHandles"]="serverz apply|file-handle ceiling too low — serverz raises nofile to 65535"
+    ["DesktopServices"]="serverz apply|desktop daemons wasting RAM — serverz stops and disables them"
+    ["GpuPersistence"]="serverz apply|GPU persistence off — serverz turns it on for faster inference spin-up"
+    ["Storage"]="cleanupz|root filesystem filling up — cleanupz reclaims space safely"
 )
 
 # manual push from any tool: suggest_tool firewallz "no firewall rules found"

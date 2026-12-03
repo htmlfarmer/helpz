@@ -89,6 +89,7 @@ terminal gets more. See [PAGE-MODE.md](PAGE-MODE.md) for the internals.
 | `secretz` | Secrets, Passwords & Credential Auditor |
 | `securityz` | Visual Security Audit Dashboard |
 | `sensorz` | Hardware sensor sweep: thermals, throttle, power, drives, GPU |
+| `serverz` | Server readiness detector & headless-server configurator |
 | `setupz` | One command to make the whole suite work from anywhere |
 | `sitemapz` | Standalone deep sitemap audit |
 | `slowz` | System slowness diagnostic tool |
