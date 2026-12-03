@@ -129,7 +129,10 @@ c_crit() { CHK_TOTAL=$((CHK_TOTAL + 1)); critf "$1" "$2" "${3:-}"; }
 
 # Desktop daemons a server has no business running (the display manager is
 # handled separately — it is the one that actually shows the login screen).
-DESKTOP_SVCS=(bluetooth cups ModemManager)
+# cups-browsed and cups.socket matter: disabling only cups.service lets
+# cups-browsed RE-ACTIVATE it on every boot (Requires=), which is exactly
+# how yalla's "desktop daemons running: cups" warning survived a reboot.
+DESKTOP_SVCS=(bluetooth cups cups-browsed cups.socket ModemManager)
 
 # ---------- sudo resolution ----------
 # "" = run directly (root or read-only), "sudo" = prefix every mutation.
@@ -344,11 +347,16 @@ do_check() {
         pers=$(nvidia-smi --query-gpu=persistence_mode --format=csv,noheader 2>/dev/null | head -1)
         add_json_field gpu_persistence "${pers:-}"
         info "driver ${drv:-?} · ${vram:-?} MiB VRAM"
-        if [[ "$pers" == "Enabled" ]]; then
+        if [[ -z "$pers" ]]; then
+            # nvidia-smi exists but returned nothing — driver/GPU problem, not
+            # a persistence setting. Don't blame persistence for a dead driver.
+            warnf "gpu_issue" "nvidia-smi present but no usable GPU reading" \
+                  "kernel/driver mismatch? — rebuild via DKMS, then reboot (driverz diagnoses)"
+        elif [[ "$pers" == "Enabled" ]]; then
             c_ok "GPU persistence mode on"
         else
             c_warn "GpuPersistence" "GPU persistence off — every new process pays driver init latency" \
-                             "serverz apply: nvidia-smi -pm 1 + enable nvidia-persistenced"
+                             "serverz apply: nvidia-smi -pm 1 + a boot oneshot (persistence resets on reboot)"
         fi
         if [[ -n "$vram" && "$vram" -lt 8192 ]]; then
             info "${vram} MiB VRAM — large models need quantisation and partial CPU offload"
@@ -602,6 +610,28 @@ WantedBy=multi-user.target'
         if systemctl cat nvidia-persistenced.service >/dev/null 2>&1; then
             run_sudo "enable nvidia-persistenced" $SUDO systemctl enable --now nvidia-persistenced.service
         fi
+        # Persistence mode RESETS to Disabled on every reboot, and the
+        # shipped nvidia-persistenced runs --no-persistence-mode (yalla's
+        # Quadro came back Disabled after a clean boot). A oneshot re-arms
+        # it at boot regardless of the daemon's flags — same pattern as
+        # serverz-performance.
+        FILES+=(/etc/systemd/system/serverz-nvidia-persistence.service)
+        write_conf /etc/systemd/system/serverz-nvidia-persistence.service '[Unit]
+Description=serverz: keep NVIDIA persistence mode on across boots
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '"'"'nvidia-smi -pm 1 || true'"'"'
+
+[Install]
+WantedBy=multi-user.target'
+        if (( ! DRY_RUN )); then
+            $SUDO systemctl daemon-reload 2>/dev/null || true
+            run_sudo "enable boot-time GPU persistence (serverz-nvidia-persistence)" \
+                $SUDO systemctl enable --now serverz-nvidia-persistence.service
+        fi
     fi
 
     # ---- 6. journal cap: logs must not eat the root disk ----
@@ -742,6 +772,7 @@ do_revert() {
              /etc/systemd/system.conf.d/99-serverz.conf \
              /etc/systemd/journald.conf.d/99-serverz.conf \
              /etc/systemd/system/serverz-performance.service \
+             /etc/systemd/system/serverz-nvidia-persistence.service \
              /usr/local/sbin/serverz-performance.sh; do
         if (( DRY_RUN )); then
             emit "  ${C_DIM}· would remove %s${C_RESET}\n" "$f"
