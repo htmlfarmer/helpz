@@ -395,7 +395,11 @@ do_check() {
     local rel newest
     rel=$(uname -r)
     info "running: $rel"
-    newest=$(dpkg-query -W -f='${Package}\n' 'linux-image-[0-9]*' 2>/dev/null | sort -V | tail -1)
+    # Exclude the -dbg package: it is debug symbols, not a bootable kernel,
+    # but sorts LAST — naming it as 'the newer kernel to reboot into' would
+    # point at something /boot does not contain.
+    newest=$(dpkg-query -W -f='${Package}\n' 'linux-image-[0-9]*' 2>/dev/null \
+        | grep -v -- '-dbg' | sort -V | tail -1)
     newest=${newest#linux-image-}
     if [[ -n "$newest" && "$newest" != "$rel" ]] \
        && [[ "$(printf '%s\n%s\n' "$rel" "$newest" | sort -V | tail -1)" == "$newest" ]]; then
