@@ -105,6 +105,16 @@ built into ~/linux-build is installed too (compile skipped, GRUB one-shot
 safety net) — one command does the whole conversion. Every change is
 recorded in ~/.serverz/state so `serverz revert` puts the desktop back.
 
+WHAT YOU GAIN (typical desktop box)
+  boot        gdm + GNOME gone — userspace boot often drops 15-40 s
+  RAM         ~160-500 MB returned to builds and models
+  background  no compositor/tray/miners — ~1-3% of a core, always on
+  GPU VRAM    freed only if the GUI rendered on the discrete GPU
+  honest bit  typing commands will NOT feel faster from this alone —
+              the real speedups are the governor (powersave → performance)
+              and NVIDIA persistence that apply sets alongside.
+  watch it:   systemd-analyze time · free -h · serverz check (after reboot)
+
 Exit: 0 ready · 1 gaps · 2 critical (lockout risk)
 EOF
 }
