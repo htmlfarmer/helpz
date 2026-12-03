@@ -47,6 +47,13 @@ PING_COUNT=5
 TIMEOUT=10
 DARKSTAT_URL="http://192.168.1.1:667/hosts/?full=yes&sort=total"
 USE_ROUTER=1
+# --- Internet sharing (tethering) ---
+# SHARE_MODE: "" (off, just report) | share | unshare
+SHARE_MODE=""
+SHARE_IFACE=""        # the interface that RECEIVES the shared link
+SHARE_SSID=""         # hotspot name, when sharing over Wi-Fi
+SHARE_KEY=""          # hotspot passphrase, when sharing over Wi-Fi
+SHARE_CON="Internet-Sharing"   # the profile name nmcli manages
 START_TS=$(date +%s)
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S %Z')
 HOSTNAME_SHORT=$(hostname -s 2>/dev/null || echo "host")
@@ -67,6 +74,14 @@ while [[ $i -lt $# ]]; do
     --iface|-i)    i=$((i+1)); IFACE="${ARGS[$i]:-}" ;;
     --sniff=*)     SNIFF_SECS="${arg#--sniff=}" ;;
     --sniff)       i=$((i+1)); SNIFF_SECS="${ARGS[$i]:-0}" ;;
+    --share)        SHARE_MODE="share" ;;
+    --unshare)      SHARE_MODE="unshare" ;;
+    --share-if=*)   SHARE_IFACE="${arg#--share-if=}" ;;
+    --share-if)     i=$((i+1)); SHARE_IFACE="${ARGS[$i]:-}" ;;
+    --share-ssid=*) SHARE_SSID="${arg#--share-ssid=}" ;;
+    --share-ssid)   i=$((i+1)); SHARE_SSID="${ARGS[$i]:-}" ;;
+    --share-key=*)  SHARE_KEY="${arg#--share-key=}" ;;
+    --share-key)    i=$((i+1)); SHARE_KEY="${ARGS[$i]:-}" ;;
     --no-color)    NO_COLOR=1 ;;
         --json)
             JSON_OUT=1
@@ -101,6 +116,8 @@ USAGE
   ./networkz --iface eth0           Pin to a specific interface
   ./networkz --sniff 10             Capture 10s on default iface
   ./networkz --no-router            Skip the LAN top talkers section
+  sudo ./networkz --share           Share this machine's internet onward
+  sudo ./networkz --unshare         Stop sharing and remove the profile
   ./networkz --no-color             Plain output
   ./networkz --json                 Machine-readable summary
 
@@ -110,6 +127,11 @@ OPTIONS
   --quick           Faster scan (fewer pings, no sniff)
   --router=URL      Custom darkstat URL for LAN talkers
   --no-router       Skip LAN top talkers section
+  --share           Share this machine's internet onward (needs root)
+  --unshare         Stop sharing and remove the profile (needs root)
+  --share-if=IFACE  Which interface receives the shared link
+  --share-ssid=SSID Hotspot name when sharing over Wi-Fi
+  --share-key=KEY   Hotspot passphrase when sharing over Wi-Fi
   --timeout=N       Connection timeout in seconds
   --no-color        Disable colors
   --json            Output JSON summary
@@ -1435,6 +1457,250 @@ if run ping -6 -c 1 -W 2 2606:4700:4700::1111 >/dev/null 2>&1; then
   ok "IPv6 reachable (Cloudflare)"
 else
   info "${C_DIM}IPv6 not reachable or disabled${C_RESET}"
+fi
+
+# ============================================================================
+# SECTION 10.5: Internet sharing (tethering)
+# ----------------------------------------------------------------------------
+# Two directions, and the difference matters:
+#
+#   DOWNSTREAM (the interface that RECEIVES the shared link) is the one
+#   that gets ipv4.method=shared. That is the port you plug the other
+#   machine into, or the radio that becomes the hotspot. The upstream is
+#   whatever already carries the internet - the profile that owns the
+#   default route.
+#
+#   The nmcli recipe is exactly:
+#       nmcli connection add type ethernet ifname <if> \
+#           con-name Internet-Sharing ipv4.method shared ipv6.method disabled
+#       nmcli connection up Internet-Sharing
+#   and to remove it:
+#       nmcli connection down Internet-Sharing
+#       nmcli connection delete Internet-Sharing
+#
+# For a Wi-Fi hotspot the profile is a wifi type in "ap" mode with a
+# passphrase, because an access point that speaks plaintext WPA is a
+# liability, not a feature.
+# ============================================================================
+
+nm_share_profile_exists() {
+    nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq "$SHARE_CON"
+}
+
+nm_share_profile_active() {
+    nmcli -t -f NAME,STATE connection show 2>/dev/null \
+        | awk -F: -v n="$SHARE_CON" '$1 == n && $2 == "activated" { found = 1 } END { exit !found }'
+}
+
+nm_share_upstream() {
+    # The profile that owns the default route is the uplink.
+    # "nmcli -t -f NAME,DEVICE connection show --active" prints NAME:DEVICE
+    # pairs. (Asking for one profile by UUID is not valid nmcli syntax -
+    # "con show uuid <uuid>" is rejected as an unknown field.)
+    local dev
+    dev=$(ip route show default 2>/dev/null | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+    [[ -z "$dev" ]] && return 1
+    nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null \
+        | awk -F: -v d="$dev" '$2 == d { print $1; exit }'
+}
+
+# Which interface should carry the shared link?
+# Preference order: the one the user named, then a wired port that is not
+# the uplink, then a radio.
+pick_share_iface() {
+    local up_dev cand
+    up_dev=$(ip route show default 2>/dev/null | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+
+    if [[ -n "$SHARE_IFACE" ]]; then
+        [[ -e "/sys/class/net/$SHARE_IFACE" ]] && { printf '%s' "$SHARE_IFACE"; return 0; }
+        return 1
+    fi
+
+    # A wired port that is not the uplink - the classic "cable to the
+    # other laptop" case.
+    #
+    # The physical test is NOT "does /sys/class/net/X/device exist": it
+    # exists for EVERY interface, including bridges, docker0 and
+    # veth pairs, and those all resolve into /sys/devices/virtual/. A
+    # real NIC resolves into /sys/devices/pci... or /sys/devices/usb...
+    # so that is what separates them.
+    for cand in /sys/class/net/*; do
+        cand="${cand##*/}"
+        [[ "$cand" == "$up_dev" ]] && continue
+        [[ "$cand" == "lo" ]] && continue
+        [[ -d "/sys/class/net/$cand/wireless" ]] && continue
+        _cdev=$(readlink -f "/sys/class/net/$cand/device" 2>/dev/null)
+        [[ -z "$_cdev" ]] && continue
+        case "$_cdev" in
+            /sys/devices/virtual/*) continue ;;
+        esac
+        printf '%s' "$cand"
+        return 0
+    done
+
+    # Otherwise a radio.
+    for cand in /sys/class/net/*; do
+        cand="${cand##*/}"
+        [[ "$cand" == "$up_dev" ]] && continue
+        [[ -d "/sys/class/net/$cand/wireless" ]] || continue
+        printf '%s' "$cand"
+        return 0
+    done
+    return 1
+}
+
+section "INTERNET SHARING"
+
+SHARE_ACTIVE=0
+if command -v nmcli >/dev/null 2>&1; then
+    if nm_share_profile_exists; then
+        if nm_share_profile_active; then
+            SHARE_ACTIVE=1
+            ok "sharing profile ${C_BOLD}${C_CYAN}$SHARE_CON${C_RESET} is ${C_GREEN}active${C_RESET}"
+        else
+            info "sharing profile ${C_BOLD}${C_CYAN}$SHARE_CON${C_RESET} exists but is not active"
+        fi
+        _sdev=$(nmcli -t -f NAME,DEVICE connection show 2>/dev/null \
+            | awk -F: -v n="$SHARE_CON" '$1 == n { print $2; exit }')
+        [[ -n "$_sdev" ]] && info "downstream interface: ${C_BOLD}${C_CYAN}$_sdev${C_RESET}"
+        _sup=$(nm_share_upstream)
+        [[ -n "$_sup" ]] && info "upstream (carries the internet): ${C_BOLD}${C_CYAN}$_sup${C_RESET}"
+    else
+        info "no sharing profile named ${C_BOLD}$SHARE_CON${C_RESET}"
+    fi
+else
+    info "${C_DIM}nmcli not installed - sharing state unknown${C_RESET}"
+fi
+
+# The NAT rules are the real proof that sharing is doing something.
+if [[ $SHARE_ACTIVE -eq 1 ]]; then
+    if run iptables -t nat -L POSTROUTING -n 2>/dev/null | grep -q MASQUERATE; then
+        ok "NAT masquerading is in place (traffic is being shared)"
+    elif run nft list ruleset 2>/dev/null | grep -q masquerade; then
+        ok "NAT masquerading is in place (nftables)"
+    else
+        warn "sharing profile is active but no masquerade rule was found"
+        warn "NM may still be setting it up, or another firewall is in the way"
+    fi
+fi
+
+# ---------- ACTION: start or stop sharing ----------
+if [[ -n "$SHARE_MODE" ]]; then
+    if ! command -v nmcli >/dev/null 2>&1; then
+        crit "nmcli is not installed - cannot manage sharing"
+        info "install it with: sudo apt install network-manager"
+        exit 2
+    fi
+
+    # Everything below writes to the system: it needs root.
+    if [[ $EUID -ne 0 ]]; then
+        info "${C_DIM}sharing changes the system's network configuration - re-run with sudo${C_RESET}"
+        case "$SHARE_MODE" in
+            share)
+                _if=$(pick_share_iface) || _if=""
+                if [[ -z "$_if" ]]; then
+                    info "${C_DIM}the command would be:${C_RESET}"
+                    info "${C_DIM}  sudo nmcli connection add type ethernet ifname <iface> con-name $SHARE_CON ipv4.method shared ipv6.method disabled${C_RESET}"
+                    info "${C_DIM}  sudo nmcli connection up $SHARE_CON${C_RESET}"
+                else
+                    info "${C_DIM}the command would be:${C_RESET}"
+                    info "${C_DIM}  sudo nmcli connection add type ethernet ifname $_if con-name $SHARE_CON ipv4.method shared ipv6.method disabled${C_RESET}"
+                    info "${C_DIM}  sudo nmcli connection up $SHARE_CON${C_RESET}"
+                fi
+                ;;
+            unshare)
+                info "${C_DIM}the command would be:${C_RESET}"
+                info "${C_DIM}  sudo nmcli connection down $SHARE_CON${C_RESET}"
+                info "${C_DIM}  sudo nmcli connection delete $SHARE_CON${C_RESET}"
+                ;;
+        esac
+        exit 1
+    fi
+
+    if [[ "$SHARE_MODE" == "share" ]]; then
+        _if=$(pick_share_iface) || _if=""
+        if [[ -z "$_if" ]]; then
+            crit "no suitable downstream interface found"
+            info "name one explicitly: --share-if <iface>"
+            info "candidates: ${C_DIM}$(ls /sys/class/net | tr '\n' ' ')${C_RESET}"
+            exit 2
+        fi
+
+        # A radio sharing the link becomes an ACCESS POINT: it needs the ap
+        # mode and a passphrase. A wired port just needs the shared method.
+        _is_wifi=0
+        [[ -d "/sys/class/net/$_if/wireless" ]] && _is_wifi=1
+
+        if nm_share_profile_exists; then
+            info "profile ${C_BOLD}$SHARE_CON${C_RESET} already exists - updating it"
+            nmcli connection delete "$SHARE_CON" >/dev/null 2>&1 || true
+        fi
+
+        if (( _is_wifi )); then
+            _ssid="${SHARE_SSID:-Internet-Sharing}"
+            _key="$SHARE_KEY"
+            if [[ -z "$_key" ]]; then
+                _key=$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 12)
+                [[ -z "$_key" ]] && _key="changeme123"
+            fi
+            info "creating a Wi-Fi access point on ${C_BOLD}$_if${C_RESET}"
+            nmcli connection add type wifi ifname "$_if" ssid "$_ssid" \
+                con-name "$SHARE_CON" \
+                ipv4.method shared ipv6.method disabled \
+                802-11-wireless.mode ap \
+                802-11-wireless-security.key-mgmt wpa-psk \
+                802-11-wireless-security.psk "$_key" >/dev/null 2>&1
+            if [[ $? -eq 0 ]]; then
+                ok "created ${C_BOLD}$SHARE_CON${C_RESET}  ${C_DIM}ssid=$_ssid${C_RESET}"
+                info "hotspot password: ${C_BOLD}${C_CYAN}$_key${C_RESET}  ${C_DIM}(save it - it is not stored in the clear)${C_RESET}"
+            else
+                crit "could not create the hotspot profile"
+                nmcli connection add type wifi ifname "$_if" ssid "$_ssid" \
+                    con-name "$SHARE_CON" ipv4.method shared ipv6.method disabled \
+                    802-11-wireless.mode ap 2>&1 | sed 's/^/    /'
+                exit 2
+            fi
+        else
+            info "creating a shared connection on ${C_BOLD}$_if${C_RESET}"
+            if nmcli connection add type ethernet ifname "$_if" \
+                con-name "$SHARE_CON" \
+                ipv4.method shared ipv6.method disabled >/dev/null 2>&1; then
+                ok "created ${C_BOLD}$SHARE_CON${C_RESET}"
+            else
+                crit "could not create the shared connection"
+                nmcli connection add type ethernet ifname "$_if" \
+                    con-name "$SHARE_CON" ipv4.method shared ipv6.method disabled 2>&1 | sed 's/^/    /'
+                exit 2
+            fi
+        fi
+
+        if nmcli connection up "$SHARE_CON" >/dev/null 2>&1; then
+            ok "sharing is ${C_GREEN}up${C_RESET}"
+            _up=$(nm_share_upstream)
+            [[ -n "$_up" ]] && info "sharing the internet from ${C_BOLD}${C_CYAN}$_up${C_RESET} via ${C_BOLD}$_if${C_RESET}"
+            info "clients get an address from DHCP (usually 10.42.x.0/24)"
+            info "stop it again with: ${C_BOLD}sudo ./networkz --unshare${C_RESET}"
+        else
+            crit "the connection was created but would not activate"
+            nmcli connection up "$SHARE_CON" 2>&1 | sed 's/^/    /'
+            exit 2
+        fi
+    fi
+
+    if [[ "$SHARE_MODE" == "unshare" ]]; then
+        if ! nm_share_profile_exists; then
+            info "no profile named ${C_BOLD}$SHARE_CON${C_RESET} - nothing to remove"
+            exit 0
+        fi
+        nmcli connection down "$SHARE_CON" >/dev/null 2>&1 || true
+        if nmcli connection delete "$SHARE_CON" >/dev/null 2>&1; then
+            ok "sharing stopped and the profile was removed"
+        else
+            crit "could not delete the profile"
+            nmcli connection delete "$SHARE_CON" 2>&1 | sed 's/^/    /'
+            exit 2
+        fi
+    fi
 fi
 
 # ============================================================================

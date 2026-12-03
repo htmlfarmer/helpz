@@ -21,6 +21,7 @@
 #   ./wifiz --json          # machine-readable summary
 #   ./wifiz --scan          # force a fresh access-point scan
 #   ./wifiz --watch 5       # re-run every 5 seconds (Ctrl+C to stop)
+#   ./wifiz --remote box    # run the same probe on ANOTHER machine over SSH
 #
 # Requires: (nothing hard — degrades gracefully without iw/nmcli/rfkill)
 # Optional: iw, nmcli, rfkill, ethtool, lspci, lsusb, ping, ip, getent
@@ -41,6 +42,18 @@ HOSTNAME_SHORT=$(hostname -s 2>/dev/null || echo "host")
 WARNINGS=0
 CRITICAL=0
 JSON_FIELDS=()
+# --- Remote debugging ---
+# wifiz can diagnose ANOTHER machine over SSH: the same probe, the same
+# report, run on the far side. That is how you debug the wireless on a
+# box you are not sitting at.
+REMOTE_HOST=""
+REMOTE_USER=""
+REMOTE_TOOLS=""
+REMOTE_SUDO=0
+REMOTE_KEY=""
+REMOTE_NOTE=""
+SSH_OPTS=(-o ConnectTimeout=10 -o ServerAliveInterval=15)
+SSH_TARGET=
 
 # ---------- Args ----------
 ARGS=("$@")
@@ -49,6 +62,13 @@ while [[ $i -lt $# ]]; do
   arg="${ARGS[$i]}"
   case "$arg" in
     --scan)        FORCE_SCAN=1 ;;
+    --remote=*)    REMOTE_HOST="${arg#--remote=}" ;;
+    --remote)      i=$((i+1)); REMOTE_HOST="${ARGS[$i]:-}" ;;
+    --remote-user=*) REMOTE_USER="${arg#--remote-user=}" ;;
+    --remote-user)  i=$((i+1)); REMOTE_USER="${ARGS[$i]:-}" ;;
+    --remote-sudo)  REMOTE_SUDO=1 ;;
+    --remote-key=*) REMOTE_KEY="${arg#--remote-key=}" ;;
+    --remote-key)   i=$((i+1)); REMOTE_KEY="${ARGS[$i]:-}" ;;
     --watch=*)     WATCH_INTERVAL="${arg#--watch=}"
                    [[ "$WATCH_INTERVAL" =~ ^[0-9]+$ ]] || WATCH_INTERVAL=5 ;;
     --watch)       _nxt="${ARGS[$((i+1))]:-}"
@@ -86,10 +106,16 @@ USAGE
   ./wifiz --json          Machine-readable summary
   ./wifiz --scan          Force a fresh access-point scan
   ./wifiz --watch 5       Re-run every 5 seconds (Ctrl+C to stop)
+  ./wifiz --remote box    Diagnose ANOTHER machine over SSH
+  ./wifiz --remote box --remote-user me
 
 OPTIONS
   --scan           Force a fresh AP scan (nmcli --rescan yes; iw scan as root)
   --watch[=N]      Re-run every N seconds (default 5)
+  --remote=HOST    Diagnose HOST over SSH (user@host allowed)
+  --remote-user=U  SSH user for --remote
+  --remote-sudo    Run the remote probes through sudo -n
+  --remote-key=KEY SSH private key to use for --remote
   --no-color       Disable colors
   --json           Output JSON summary
   -h, --help       Show this help
@@ -136,6 +162,39 @@ if [[ "${AI_VERDICT:-}" == "1" ]]; then
     source "$SCRIPT_DIR/lib/ai.sh" 2>/dev/null || true
 fi
 
+# ---------- Remote setup ----------
+if [[ -n "$REMOTE_HOST" ]]; then
+    SSH_TARGET="$REMOTE_HOST"
+    [[ -n "$REMOTE_USER" ]] && SSH_TARGET="$REMOTE_USER@$REMOTE_HOST"
+    [[ -n "$REMOTE_KEY" ]] && SSH_OPTS+=(-i "$REMOTE_KEY")
+
+    if ! command -v ssh >/dev/null 2>&1; then
+        echo "wifiz: ssh is not installed - cannot reach the remote host" >&2
+        exit 64
+    fi
+
+    # BatchMode on: a password prompt here would hang a non-interactive
+    # run forever, and a diagnostic that hangs is worse than one that
+    # fails with a clear message.
+    if ! ssh -o BatchMode=yes "${SSH_OPTS[@]}" "$SSH_TARGET" true 2>/dev/null; then
+        echo "wifiz: cannot reach $SSH_TARGET over SSH" >&2
+        echo "  check the host name, your key, and that sshd is running there" >&2
+        echo "  try: ssh $SSH_TARGET   (once that works, this tool will too)" >&2
+        exit 1
+    fi
+
+    # One round trip asks about every probe tool the report needs. The
+    # answer is cached for the rest of the run.
+    REMOTE_TOOLS=$(ssh -o BatchMode=yes "${SSH_OPTS[@]}" "$SSH_TARGET" 'for c in iw nmcli rfkill ethtool lspci lsusb ip ping getent; do command -v "$c" 2>/dev/null && echo "$c"; done' 2>/dev/null | tr "\n" " ")
+
+    # The report names the machine it is about.
+    HOSTNAME_SHORT=$(ssh -o BatchMode=yes "${SSH_OPTS[@]}" "$SSH_TARGET" 'hostname -s' 2>/dev/null)
+    [[ -z "$HOSTNAME_SHORT" ]] && HOSTNAME_SHORT="$REMOTE_HOST"
+    # NOT part of TIMESTAMP: that value goes into the JSON output as a
+    # plain string, and ANSI colour codes do not belong in JSON.
+    REMOTE_NOTE="via $SSH_TARGET"
+fi
+
 # ---------- Banner ----------
 if [[ ${JSON_OUT:-0} -eq 0 ]]; then
     printf "${C_BOLD}${C_MAGENTA}"
@@ -148,18 +207,93 @@ BANNER
     printf "${C_RESET}\n"
     printf "${C_DIM}  v${SCRIPT_VERSION} — %s on %s${C_RESET}\n\n" \
         "$TIMESTAMP" "$HOSTNAME_SHORT"
+    if [[ -n "${REMOTE_NOTE:-}" ]]; then
+        printf "${C_DIM}  ${REMOTE_NOTE}${C_RESET}\n"
+    fi
+    printf "\n"
 fi
 
 # ---------- helpers ----------
-have() { command -v "$1" >/dev/null 2>&1; }
+have() { rsh_have "$1"; }
 
 # run_to <secs> <cmd...> — bounded runtime; falls back to a plain run when
 # coreutils 'timeout' is missing (it never blocks on input either way).
+#
+# For a remote target the timeout applies to the SSH call, so a probe
+# that hangs on the far side is still bounded here.
 run_to() {
     local s="$1"; shift
-    if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else "$@"; fi
+    if [[ -n "$REMOTE_HOST" ]]; then
+        local cmd="" a
+        for a in "$@"; do
+            printf -v a '%q' "$a"
+            cmd+=" $a"
+        done
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "$s" ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$cmd"
+        else
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$cmd"
+        fi
+    elif command -v timeout >/dev/null 2>&1; then
+        timeout "$s" "$@"
+    else
+        "$@"
+    fi
 }
 
+# --- remote execution -------------------------------------------------
+# Every probe in this tool goes through rsh(), so --remote needs no
+# second copy of the logic: the same commands run on the far side and
+# the same parsing reads their output.
+#
+# The command is sent as ONE quoted string, because ssh hands the
+# remote side a command LINE, not an argument list - a path with a
+# space in it would otherwise split into two arguments.
+rsh() {
+    local cmd="" a
+    for a in "$@"; do
+        printf -v a '%q' "$a"
+        cmd+=" $a"
+    done
+    if [[ -n "$REMOTE_HOST" ]]; then
+        if (( REMOTE_SUDO )); then
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo -n $cmd"
+        else
+            ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$cmd"
+        fi
+    else
+        eval "$cmd"
+    fi
+}
+
+# rsh_q <cmd...> - like rsh(), but for commands whose OUTPUT is parsed
+# here: the pipe stays on this side, only the command runs over there.
+rsh_q() {
+    local cmd="" a
+    for a in "$@"; do
+        printf -v a '%q' "$a"
+        cmd+=" $a"
+    done
+    if [[ -n "$REMOTE_HOST" ]]; then
+        ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$cmd"
+    else
+        eval "$cmd"
+    fi
+}
+
+# rsh_have <cmd> - is <cmd> available on the TARGET (not locally)?
+# For a remote host the answer comes from ONE SSH round trip that asks
+# about every tool at once; the result is cached for the whole run.
+rsh_have() {
+    if [[ -z "$REMOTE_HOST" ]]; then
+        command -v "$1" >/dev/null 2>&1
+        return $?
+    fi
+    case " $REMOTE_TOOLS " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 # bitcount 0x3 → 2 (antenna element counts come as hex masks)
 bitcount() {
     [[ -z "${1:-}" ]] && { printf '0'; return; }
@@ -206,14 +340,20 @@ nm_split() {
 section "1 · WIFI HARDWARE / DEVICE SPECS"
 
 WIFI_IFS=()
-for _d in /sys/class/net/*; do
-    [[ -e "$_d/phy80211" || -d "$_d/wireless" ]] && WIFI_IFS+=("${_d##*/}")
-done
+if [[ -n "$REMOTE_HOST" ]]; then
+    while IFS= read -r _x; do
+        [[ -n "$_x" ]] && WIFI_IFS+=("$_x")
+    done < <(rsh_q sh -c 'for d in /sys/class/net/*; do [ -e "$d/phy80211" ] || [ -d "$d/wireless" ] || continue; echo "${d##*/}"; done' 2>/dev/null)
+else
+    for _d in /sys/class/net/*; do
+        [[ -e "$_d/phy80211" || -d "$_d/wireless" ]] && WIFI_IFS+=("${_d##*/}")
+    done
+fi
 if (( ${#WIFI_IFS[@]} == 0 )) && have iw; then
-    while IFS= read -r _x; do WIFI_IFS+=("$_x"); done < <(iw dev 2>/dev/null | awk '/Interface /{print $2}')
+    while IFS= read -r _x; do WIFI_IFS+=("$_x"); done < <(rsh_q iw dev 2>/dev/null | awk '/Interface /{print $2}')
 fi
 if (( ${#WIFI_IFS[@]} == 0 )) && have nmcli; then
-    while IFS= read -r _x; do WIFI_IFS+=("$_x"); done < <(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi"{print $1}')
+    while IFS= read -r _x; do WIFI_IFS+=("$_x"); done < <(rsh_q nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi"{print $1}')
 fi
 
 add_json_field wifi_interfaces ${#WIFI_IFS[@]} 1
@@ -223,7 +363,7 @@ if (( ${#WIFI_IFS[@]} > 0 )); then
     IF="${WIFI_IFS[0]}"
     if have iw; then
         for _c in "${WIFI_IFS[@]}"; do
-            if iw dev "$_c" link 2>/dev/null | grep -q '^Connected to'; then IF="$_c"; break; fi
+            if rsh_q iw dev "$_c" link 2>/dev/null | grep -q '^Connected to'; then IF="$_c"; break; fi
         done
     fi
     info "wireless interfaces: ${C_BOLD}${WIFI_IFS[*]}${C_RESET}"
@@ -244,23 +384,23 @@ for IFACE in "${WIFI_IFS[@]}"; do
     is_primary=0
     [[ "$IFACE" == "$IF" ]] && is_primary=1
 
-    MAC=$(cat "/sys/class/net/${IFACE}/address" 2>/dev/null)
-    PHY=$(cat "/sys/class/net/${IFACE}/phy80211/name" 2>/dev/null)
-    if [[ -z "$PHY" && -e "/sys/class/net/${IFACE}/phy80211" ]]; then
-        PHY=$(basename "$(readlink -f "/sys/class/net/${IFACE}/phy80211" 2>/dev/null)")
+    MAC=$(rsh_q cat "/sys/class/net/${IFACE}/address" 2>/dev/null)
+    PHY=$(rsh_q cat "/sys/class/net/${IFACE}/phy80211/name" 2>/dev/null)
+    if [[ -z "$PHY" ]] && rsh_q test -e "/sys/class/net/${IFACE}/phy80211"; then
+        PHY=$(basename "$(rsh_q readlink -f "/sys/class/net/${IFACE}/phy80211" 2>/dev/null)")
     fi
     emit "  ${C_DIM}mac${C_RESET}    %s   ${C_DIM}phy${C_RESET}   %s\n" "${MAC:-?}" "${PHY:-?}"
 
     # --- driver + firmware -------------------------------------------------
     DRV=""; DRV_VER=""; FW=""
     if have ethtool; then
-        _ei=$(ethtool -i "$IFACE" 2>/dev/null)
+        _ei=$(rsh_q ethtool -i "$IFACE" 2>/dev/null)
         DRV=$(awk -F': ' '/^driver:/{print $2}' <<< "$_ei")
         DRV_VER=$(awk -F': ' '/^version:/{print $2}' <<< "$_ei")
         FW=$(awk -F': ' '/^firmware-version:/{print $2}' <<< "$_ei")
     fi
-    if [[ -z "$DRV" && -e "/sys/class/net/${IFACE}/device/driver" ]]; then
-        DRV=$(basename "$(readlink -f "/sys/class/net/${IFACE}/device/driver" 2>/dev/null)")
+    if [[ -z "$DRV" ]] && rsh_q test -e "/sys/class/net/${IFACE}/device/driver"; then
+        DRV=$(basename "$(rsh_q readlink -f "/sys/class/net/${IFACE}/device/driver" 2>/dev/null)")
     fi
     if [[ -n "$DRV" ]]; then
         emit "  ${C_DIM}driver${C_RESET} %s%s\n" "$DRV" "${DRV_VER:+ v$DRV_VER}"
@@ -275,15 +415,15 @@ for IFACE in "${WIFI_IFS[@]}"; do
 
     # --- chipset identity (USB stick vs PCI card) ---------------------------
     BUS=""; VID=""; PID=""; PROD=""; BDF=""
-    _dev=$(readlink -f "/sys/class/net/${IFACE}/device" 2>/dev/null)
+    _dev=$(rsh_q readlink -f "/sys/class/net/${IFACE}/device" 2>/dev/null)
     if [[ -n "$_dev" ]]; then
         _dd="$_dev"; _up=0
         while [[ "$_dd" != "/" && $_up -lt 10 ]]; do
             if [[ -r "$_dd/idVendor" && -r "$_dd/idProduct" ]]; then
                 BUS="usb"
-                VID=$(cat "$_dd/idVendor" 2>/dev/null)
-                PID=$(cat "$_dd/idProduct" 2>/dev/null)
-                PROD=$(cat "$_dd/product" 2>/dev/null)
+                VID=$(rsh_q cat "$_dd/idVendor" 2>/dev/null)
+                PID=$(rsh_q cat "$_dd/idProduct" 2>/dev/null)
+                PROD=$(rsh_q cat "$_dd/product" 2>/dev/null)
                 break
             fi
             _dd=$(dirname "$_dd"); _up=$((_up + 1))
@@ -300,14 +440,14 @@ for IFACE in "${WIFI_IFS[@]}"; do
     if [[ "$BUS" == "usb" ]]; then
         _ls=""
         if [[ -n "$VID" && -n "$PID" ]] && have lsusb; then
-            _ls=$(lsusb -d "${VID}:${PID}" 2>/dev/null | sed 's/^.*ID //')
+            _ls=$(rsh_q lsusb -d "${VID}:${PID}" 2>/dev/null | sed 's/^.*ID //')
         fi
         CHIP_JSON="USB ${VID:-????}:${PID:-????}"
         emit "  ${C_DIM}chipset${C_RESET} USB ${C_BOLD}${VID:-????}:${PID:-????}${C_RESET} %s\n" "${PROD:-unknown}"
         [[ -n "$_ls" ]] && emit "  ${C_DIM}lsusb${C_RESET}  %s\n" "$_ls"
     elif [[ "$BUS" == "pci" ]]; then
         _lp=""
-        have lspci && _lp=$(lspci -nn -s "$BDF" 2>/dev/null)
+        have lspci && _lp=$(rsh_q lspci -nn -s "$BDF" 2>/dev/null)
         if [[ -n "$_lp" ]]; then
             CHIP_JSON="PCI $_lp"
             emit "  ${C_DIM}chipset${C_RESET} %s\n" "$_lp"
@@ -486,9 +626,9 @@ else
             if [[ "${NM_F[2]:-}" == "802-11-wireless" && "${NM_F[3]:-}" == "$IF" ]]; then
                 CONN_NAME="${NM_F[0]}"; CONN_UUID="${NM_F[1]:-}"; break
             fi
-        done < <(nmcli -t -f NAME,UUID,TYPE,DEVICE con show --active 2>/dev/null)
+        done < <(rsh_q nmcli -t -f NAME,UUID,TYPE,DEVICE con show --active 2>/dev/null)
         if [[ -n "$CONN_UUID" ]]; then
-            _km=$(nmcli -t -f 802-11-wireless-security.key-mgmt con show "$CONN_UUID" 2>/dev/null)
+            _km=$(rsh_q nmcli -t -f 802-11-wireless-security.key-mgmt con show "$CONN_UUID" 2>/dev/null)
             KEYMGMT="${_km#*:}"
         fi
         case "$KEYMGMT" in
@@ -509,13 +649,13 @@ else
                 if [[ "${NM_F[1]:-}" == "$_bup" && -n "${NM_F[5]:-}" ]]; then
                     SECURITY="${NM_F[5]}"; break
                 fi
-            done < <(nmcli -t -f SSID,BSSID,CHAN,SIGNAL,FREQ,SECURITY device wifi list --rescan no 2>/dev/null)
+            done < <(rsh_q nmcli -t -f SSID,BSSID,CHAN,SIGNAL,FREQ,SECURITY device wifi list --rescan no 2>/dev/null)
         fi
     fi
 
     if have ip; then
-        IP4=$(ip -4 addr show dev "$IF" 2>/dev/null | awk '/inet /{print $2; exit}')
-        IP6=$(ip -6 addr show dev "$IF" scope global 2>/dev/null | awk '/inet6 /{print $2; exit}')
+        IP4=$(rsh_q ip -4 addr show dev "$IF" 2>/dev/null | awk '/inet /{print $2; exit}')
+        IP6=$(rsh_q ip -6 addr show dev "$IF" scope global 2>/dev/null | awk '/inet6 /{print $2; exit}')
     fi
 
     if [[ -n "$SSID" ]]; then
@@ -567,7 +707,7 @@ section "3 · RFKILL / RADIO STATE"
 
 RF_SOFT=0; RF_HARD=0; RF_FOUND=0
 if have rfkill; then
-    _rf=$(rfkill list 2>/dev/null)
+    _rf=$(rsh_q rfkill list 2>/dev/null)
     _cur=0
     while IFS= read -r _l; do
         case "$_l" in
@@ -593,7 +733,7 @@ else
 fi
 
 if have nmcli; then
-    _radio=$(nmcli -t -f WIFI radio 2>/dev/null)
+    _radio=$(rsh_q nmcli -t -f WIFI radio 2>/dev/null)
     if [[ "$_radio" == "disabled" ]]; then
         crit "Wi-Fi radio is disabled in software (NetworkManager)" "nmcli radio wifi on"
         add_json_field radio_enabled "false"
@@ -778,8 +918,8 @@ GW=""; GW_LOSS=-1; GW_AVG=""; EXT_LOSS=-1; EXT_AVG=""; DNS_OK=-1
 if ! have ip; then
     info "ip (iproute2) not installed — cannot read routes"
 else
-    GW=$(ip route show default 2>/dev/null | awk -v ifc="$IF" '$1=="default" && $4=="dev" && $5==ifc {print $3; exit}')
-    [[ -z "$GW" ]] && GW=$(ip route show default 2>/dev/null | awk '$1=="default"{print $3; exit}')
+    GW=$(rsh_q ip route show default 2>/dev/null | awk -v ifc="$IF" '$1=="default" && $4=="dev" && $5==ifc {print $3; exit}')
+    [[ -z "$GW" ]] && GW=$(rsh_q ip route show default 2>/dev/null | awk '$1=="default"{print $3; exit}')
     if [[ -z "$GW" ]]; then
         if [[ -n "$IP4" ]]; then
             warnf "Routing" "no default route — the interface has an address but cannot reach other networks" "ip route; check the AP/DHCP lease"

@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+
+# shellcheck source=.helpz_log.sh
+. "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/.helpz_log.sh"
+# ============================================================================
+# bugz - Known-Bug Finder
+# ----------------------------------------------------------------------------
+# The journal tells you THAT something broke. bugz tells you WHAT broke.
+#
+# It matches the system log against a catalog of known failure signatures
+# (lib/bugsig.sh): every entry is a specific, named, already-understood
+# fault - the iwlwifi firmware crash, the wpa_supplicant handshake failure,
+# the conntrack table overflow - together with the fix that actually
+# resolves it and the tool that goes deeper.
+#
+# Wireless and network faults are the headline case, because they are the
+# ones that waste hours: the adapter is present, the driver loaded, the
+# radio unblocked, and the link still will not come up.
+#
+# Usage:
+#   ./bugz                     Scan everything (journal + kernel log)
+#   ./bugz --wifi              Only wireless signatures
+#   ./bugz --net               Only network signatures
+#   ./bugz --list              List the whole signature catalog
+#   ./bugz --last 2h           Look back 2 hours (default 24h)
+#   ./bugz --since "7 days ago"
+#   ./bugz --json               Machine-readable summary
+#
+# Requires: journalctl (optional), dmesg (optional)
+# Exits 0 if clean, 1 warnings, 2 critical.
+# ============================================================================
+
+set -o pipefail
+
+# ---------- Configuration ----------
+NO_COLOR=0
+JSON_OUT=0
+CATEGORY="all"
+LIST_ONLY=0
+SINCE_SET=0
+SINCE="24 hours ago"
+EXIT=0
+START_TS=$(date +%s)
+TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S %Z')
+HOSTNAME_SHORT=$(hostname -s 2>/dev/null || echo "host")
+SCRIPT_VERSION="1.0.0"
+WARNINGS=0
+CRITICAL=0
+JSON_FIELDS=()
+
+# ---------- Args ----------
+ARGS=("$@")
+i=0
+while [[ $i -lt $# ]]; do
+  arg="${ARGS[$i]}"
+  case "$arg" in
+    --wifi|--wireless) CATEGORY="wifi" ;;
+    --net|--network)   CATEGORY="net" ;;
+    --all)             CATEGORY="all" ;;
+    --list)            LIST_ONLY=1 ;;
+    --since=*)   SINCE="${arg#--since=}"; SINCE_SET=1 ;;
+    --since)     i=$((i+1)); SINCE="${ARGS[$i]:-}"; SINCE_SET=1 ;;
+    --last=*)    SINCE="${arg#--last=}"; SINCE_SET=1 ;;
+    --last)      i=$((i+1)); SINCE="${ARGS[$i]:-}"; SINCE_SET=1 ;;
+    --no-color)  NO_COLOR=1 ;;
+    --ai)        AI_VERDICT=1 ;;
+    --no-ai)     AI_VERDICT=0 ;;
+        --json)
+            JSON_OUT=1
+            # JSON mode: the human report goes to stderr, stdout carries only
+            # the JSON object. fd 4 is opened HERE - before any output - and is
+            # this tool's own real stdout. It is never inherited from a parent
+            # shell, so a tool that does not source lib/common.sh still writes
+            # its JSON to the right place.
+            exec 4>&1 1>&2
+            _JSON_FD4=1
+            ;;
+    -h|--help)
+      cat << 'HELPEOF'
+
+  ╔══════════════════════════════════════════════════════════════════╗
+  ║             bugz - Known-Bug Finder                            ║
+  ╚══════════════════════════════════════════════════════════════════╝
+
+DESCRIPTION
+  Matches the system log against a catalog of known failure signatures
+  and names each fault it finds, with the fix that resolves it and the
+  tool that investigates it deeper. Wireless and network faults are the
+  headline case.
+
+USAGE
+  ./bugz                     Scan everything (journal + kernel log)
+  ./bugz --wifi              Only wireless signatures
+  ./bugz --net               Only network signatures
+  ./bugz --list              List the whole signature catalog
+  ./bugz --last 2h           Look back 2 hours (default 24h)
+  ./bugz --json              Machine-readable summary
+
+OPTIONS
+  --wifi, --wireless         Only wireless signatures
+  --net, --network           Only network signatures
+  --all                      All categories (default)
+  --list                     List the signature catalog and exit
+  --since=TIME               Journalctl time string ("2 hours ago")
+  --last=DUR                 Shorthand duration (30m, 2h, 1d, 1w)
+  --no-color                 Disable colors
+  --json                     Output JSON summary
+  -h, --help                 Show this help
+
+ALTERNATIVE COMMANDS
+  journalctl -p err --since "1h"   Raw errors in the last hour
+  journalctl -k                     Kernel ring buffer
+  dmesg --level=err,warn            Kernel messages only
+  ./logz                             Full log scanner (every error, not just known ones)
+  ./wifiz                            Live Wi-Fi state (signal, channel, rfkill)
+  ./networkz                         Live network state (interfaces, DNS, routes)
+
+HELPEOF
+      exit 0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
+    *) echo "bugz: unknown option $arg (try --help)" >&2; exit 64 ;;
+  esac
+  i=$((i+1))
+done
+
+# ---------- libs ----------
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh" 2>/dev/null || true
+# shellcheck source=lib/bugsig.sh
+source "$SCRIPT_DIR/lib/bugsig.sh" 2>/dev/null || true
+if [[ -f "$SCRIPT_DIR/lib/run_comparison.sh" ]]; then source "$SCRIPT_DIR/lib/run_comparison.sh"; fi
+if [[ "${JSON_OUT:-0}" -eq 0 && "${WATCH_INTERVAL:-0}" -eq 0 ]] && declare -f run_comparison_init >/dev/null 2>&1; then
+    run_comparison_init "bugz" 2>/dev/null || true
+fi
+
+# ---------- AI hook (opt-in via --ai) ----------
+if [[ "${AI_VERDICT:-}" == "1" ]]; then
+    # shellcheck source=lib/ai.sh
+    source "$SCRIPT_DIR/lib/ai.sh" 2>/dev/null || true
+fi
+
+# ---------- helpers ----------
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# rec <n> <text> - one numbered recommendation line
+rec() { emit "  ${C_CYAN}#%d${C_RESET} ${C_DIM}→${C_RESET} %s\n" "$1" "$2"; }
+
+# json_escape <text> - make a string safe to paste inside a JSON string
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# ---------- Catalog listing ----------
+if [[ $LIST_ONLY -eq 1 ]]; then
+    if [[ $JSON_OUT -eq 0 ]]; then
+        printf "\n  ${C_BOLD}${C_CYAN}KNOWN BUG SIGNATURES${C_RESET}  ${C_DIM}(%s)${C_RESET}\n\n" \
+            "$(bugsig_list | wc -l)"
+        printf "  ${C_DIM}%-28s %-5s %-5s %s${C_RESET}\n" "ID" "CAT" "SEV" "WHAT IT IS"
+        printf "  ${C_DIM}%-28s %-5s %-5s %s${C_RESET}\n" \
+            "----------------------------" "-----" "----" "--------------------------------"
+        bugsig_list "$CATEGORY"
+        printf "\n  ${C_DIM}scanned with: ./bugz --wifi  ·  ./bugz --net${C_RESET}\n\n"
+    else
+        [[ -n "${_JSON_FD4:-}" ]] && exec 1>&4
+        printf '{"script":"bugz","signatures":['
+        first=1
+        while IFS= read -r _line; do
+            _id="${_line%% *}"; _rest="${_line#* }"
+            _cat="${_rest%% *}"; _rest2="${_rest#* }"
+            _sev="${_rest2%% *}"; _title="${_rest2#* }"
+            [[ $first -eq 0 ]] && printf ','
+            first=0
+            printf '{"id":"%s","category":"%s","severity":"%s","title":"%s"}' \
+                "$_id" "$_cat" "$_sev" "$(json_escape "$_title")"
+        done < <(bugsig_list "$CATEGORY")
+        printf '],"count":%d}\n' "$(bugsig_list "$CATEGORY" | wc -l)"
+        exec 1>&2
+    fi
+    exit 0
+fi
+
+# ---------- Banner ----------
+if [[ ${JSON_OUT:-0} -eq 0 ]]; then
+    printf "${C_BOLD}${C_MAGENTA}"
+    cat << 'BANNER'
+   ╔═══════════════════════════════════════════════════════════════╗
+   ║  BUGZ.SH — Known-Bug Finder                                    ║
+   ║  Journal · Kernel Log · Named Faults · Real Fixes             ║
+   ╚═══════════════════════════════════════════════════════════════╝
+BANNER
+    printf "${C_RESET}\n"
+    printf "${C_DIM}  v${SCRIPT_VERSION} — %s on %s${C_RESET}\n\n" \
+        "$TIMESTAMP" "$HOSTNAME_SHORT"
+fi
+
+# ============================================================================
+# COLLECT - one text file holding everything worth scanning
+# ============================================================================
+SCAN_FILE=$(mktemp -p "${TMPDIR:-/tmp}" 2>/dev/null || mktemp)
+cleanup() { rm -f "$SCAN_FILE" 2>/dev/null; }
+# Chain pg_finish into the EXIT trap. A tool that installs its own EXIT
+# trap REPLACES the one lib/page.sh installed, and a tool that does that
+# and never calls emit_verdict never draws its page - the reader sees
+# only the "scanning..." line and the report stays in a temp file.
+# rc is captured first: declare -F would overwrite $?.
+trap "_bugz_rc=\$?; rm -f '$SCAN_FILE' 2>/dev/null; if declare -F pg_finish >/dev/null 2>&1; then pg_finish \"\$_bugz_rc\" || true; fi; exit \$_bugz_rc" EXIT
+
+JOURNAL_LINES=0
+KERNEL_LINES=0
+
+if [[ $JSON_OUT -eq 0 ]]; then
+    section "SCANNING"
+fi
+
+# --- the system journal ---
+# Read the journal ONCE, straight into the scan file. It used to be read
+# twice: once to test whether journalctl works, once to collect the text.
+# On a machine with a million journal lines that first probe cost 20
+# seconds on its own - it read the whole journal and threw it away.
+if have journalctl; then
+    _jargs=(--no-pager -q)
+    if [[ -n "$SINCE" ]]; then
+        _jargs+=(--since "$SINCE")
+    else
+        _jargs+=(-b)
+    fi
+    # Drop the suite's own sudo-prompt noise: every non-interactive
+    # sudo probe logs one, and they would otherwise dominate the
+    # "known bug" list with faults nobody has.
+    journalctl "${_jargs[@]}" 2>/dev/null | grep -vaE \
+        'a password is required ; |pam_unix\\(sudo:auth\\): conversation failed|pam_unix\\(sudo:auth\\): auth could not identify password' \
+        > "$SCAN_FILE" 2>/dev/null || true
+    JOURNAL_LINES=$(wc -l < "$SCAN_FILE" 2>/dev/null || echo 0)
+fi
+
+# --- the kernel ring buffer (where the real wireless faults live) ---
+if have dmesg; then
+    _ktmp=$(mktemp -p "${TMPDIR:-/tmp}" 2>/dev/null || mktemp)
+    dmesg 2>/dev/null > "$_ktmp" || true
+    if [[ -s "$_ktmp" ]]; then
+        KERNEL_LINES=$(wc -l < "$_ktmp" 2>/dev/null || echo 0)
+        cat "$_ktmp" >> "$SCAN_FILE" 2>/dev/null || true
+    fi
+    rm -f "$_ktmp" 2>/dev/null
+fi
+
+# --- traditional logs, when they exist and are readable ---
+for _lf in /var/log/syslog /var/log/messages /var/log/kern.log; do
+    [[ -r "$_lf" ]] || continue
+    cat "$_lf" 2>/dev/null >> "$SCAN_FILE" || true
+done
+
+TOTAL_LINES=$(wc -l < "$SCAN_FILE" 2>/dev/null || echo 0)
+
+if [[ $JSON_OUT -eq 0 ]]; then
+    [[ $JOURNAL_LINES -gt 0 ]] && info "journal: ${C_BOLD}${JOURNAL_LINES}${C_RESET} lines  ${C_DIM}(since $SINCE)${C_RESET}"
+    [[ $KERNEL_LINES -gt 0 ]] && info "kernel log: ${C_BOLD}${KERNEL_LINES}${C_RESET} lines"
+    info "total scanned: ${C_BOLD}${TOTAL_LINES}${C_RESET} lines"
+    if [[ $TOTAL_LINES -eq 0 ]]; then
+        warn "nothing to scan — no readable journal or kernel log (try: sudo ./bugz)"
+    fi
+fi
+
+# ============================================================================
+# MATCH - the known signatures
+# ============================================================================
+SCAN_OUT=$(bugsig_scan "$SCAN_FILE" "$CATEGORY")
+
+if [[ $JSON_OUT -eq 0 ]]; then
+    section "KNOWN BUGS FOUND"
+fi
+
+FOUND_COUNT=0
+CRIT_COUNT=0
+WARN_COUNT=0
+declare -a FOUND_IDS=()
+
+# Ordered worst-first: critical before warning, then by how many times it
+# happened. A signature that fired 40 times matters more than one that
+# fired once, but a critical that fired once still outranks a warning
+# that fired 40 times.
+while IFS=$'\t' read -r _id _count _sample; do
+    [[ -z "$_id" ]] && continue
+    _meta=$(bugsig_meta "$_id")
+    [[ -z "$_meta" ]] && continue
+    _cat="${_meta%%$'\t'*}"; _rest="${_meta#*$'\t'}"
+    _sev="${_rest%%$'\t'*}"; _rest2="${_rest#*$'\t'}"
+    _title="${_rest2%%$'\t'*}"; _fix="${_rest2#*$'\t'}"
+
+    FOUND_COUNT=$((FOUND_COUNT + 1))
+    FOUND_IDS+=("$_id")
+
+    case "$_sev" in
+        crit) CRIT_COUNT=$((CRIT_COUNT + 1)) ;;
+        warn) WARN_COUNT=$((WARN_COUNT + 1)) ;;
+    esac
+
+    # Record the finding through the shared helpers: that is what fills
+    # the findings chart, the append-only log and the one-page verdict.
+    # The category is the SUBSYSTEM (wifi, net, disk...) so the chart
+    # groups by area rather than by signature id.
+    _msg="${_id}: ${_title} [${_cat}, ${_count}x]"
+    case "$_sev" in
+        crit) critf "$_cat" "$_msg" "$_fix" ;;
+        warn) warnf "$_cat" "$_msg" "$_fix" ;;
+        info) info "$_msg" ;;
+    esac
+
+    # The evidence: the actual log line that matched, and the fix.
+    if [[ $JSON_OUT -eq 0 ]]; then
+        emit "      ${C_DIM}%s${C_RESET}\n" "$_sample"
+        emit "      ${C_GREEN}↳ Fix:${C_RESET} %s\n\n" "$_fix"
+    fi
+done <<< "$SCAN_OUT"
+
+if [[ $JSON_OUT -eq 0 ]]; then
+    if [[ $FOUND_COUNT -eq 0 ]]; then
+        ok "no known bug signatures matched"
+        info "${C_DIM}The log is free of the faults this catalog knows about.${C_RESET}"
+        info "${C_DIM}It can still contain errors this catalog does not know: ./logz${C_RESET}"
+    else
+        info "${C_BOLD}$FOUND_COUNT${C_RESET} known bug(s) matched  ${C_DIM}($CRIT_COUNT critical, $WARN_COUNT warning)${C_RESET}"
+    fi
+fi
+
+# ============================================================================
+# CATEGORY BREAKDOWN
+# ============================================================================
+if [[ $JSON_OUT -eq 0 && $FOUND_COUNT -gt 0 ]]; then
+    section "BREAKDOWN BY CATEGORY"
+    declare -A CAT_COUNT=()
+    for _f in "${FOUND_IDS[@]}"; do
+        _m=$(bugsig_meta "$_f")
+        _c="${_m%%$'\t'*}"
+        CAT_COUNT[$_c]=$(( ${CAT_COUNT[$_c]:-0} + 1 ))
+    done
+    for _c in wifi net disk mem svc sys; do
+        [[ -n "${CAT_COUNT[$_c]:-}" ]] || continue
+        printf "  ${C_CYAN}%-6s${C_RESET} %d known bug(s)\n" "$_c" "${CAT_COUNT[$_c]}"
+    done
+fi
+
+# ============================================================================
+# NEXT STEPS
+# ============================================================================
+if [[ $JSON_OUT -eq 0 && $FOUND_COUNT -gt 0 ]]; then
+    section "WHAT TO DO NEXT"
+    _n=0
+    # The most specific advice first: a wireless fault is investigated with
+    # wifiz (live state), not with a general log reader.
+    if [[ -n "${CAT_COUNT[wifi]:-}" ]]; then
+        _n=$((_n+1)); rec "$_n" "Live Wi-Fi state (signal, channel, rfkill, driver): ${C_BOLD}./wifiz${C_RESET}"
+    fi
+    if [[ -n "${CAT_COUNT[net]:-}" ]]; then
+        _n=$((_n+1)); rec "$_n" "Live network state (interfaces, DNS, routes): ${C_BOLD}./networkz${C_RESET}"
+    fi
+    if [[ -n "${CAT_COUNT[disk]:-}" ]]; then
+        _n=$((_n+1)); rec "$_n" "Drive health and SMART data: ${C_BOLD}./diskz${C_RESET}"
+    fi
+    if [[ -n "${CAT_COUNT[mem]:-}" ]]; then
+        _n=$((_n+1)); rec "$_n" "What is eating the memory: ${C_BOLD}./memoryz${C_RESET}"
+    fi
+    if [[ -n "${CAT_COUNT[svc]:-}" ]]; then
+        _n=$((_n+1)); rec "$_n" "Service states and the failed units: ${C_BOLD}./bootz${C_RESET}"
+    fi
+    _n=$((_n+1)); rec "$_n" "Every error, known or not: ${C_BOLD}./logz${C_RESET}"
+    _n=$((_n+1)); rec "$_n" "The full signature catalog: ${C_BOLD}./bugz --list${C_RESET}"
+fi
+
+# ---------- One-page KPIs (lib/page.sh) ----------
+if [[ $FOUND_COUNT -gt 0 ]]; then
+  pg_kpi "🐛" "known bugs" "$FOUND_COUNT" -1
+fi
+if [[ $CRIT_COUNT -gt 0 ]]; then
+  pg_kpi "🔴" "critical" "$CRIT_COUNT" -1
+fi
+if [[ $WARN_COUNT -gt 0 ]]; then
+  pg_kpi "🟡" "warnings" "$WARN_COUNT" -1
+fi
+pg_kpi "📜" "lines scanned" "$TOTAL_LINES" -1
+
+# ---------- Verdict ----------
+# The exit code is computed for EVERY run, not just the human one: a JSON
+# consumer asked for machine-readable output, not for the exit code to lie
+# and claim the machine was healthy.
+if (( CRITICAL > 0 )); then
+    EXIT=2
+elif (( WARNINGS > 0 || FOUND_COUNT > 0 )); then
+    EXIT=1
+else
+    EXIT=0
+fi
+
+if [[ $JSON_OUT -eq 0 ]]; then
+    section "VERDICT"
+    ELAPSED=$(( $(date +%s) - START_TS ))
+    if (( CRITICAL > 0 )); then
+        printf "  ${C_RED}${C_BOLD}CRITICAL${C_RESET}: %d known bug(s) with critical impact\n" "$CRITICAL"
+    elif (( FOUND_COUNT > 0 )); then
+        printf "  ${C_YELLOW}${C_BOLD}WARNINGS${C_RESET}: %d known bug(s) found\n" "$FOUND_COUNT"
+    else
+        printf "  ${C_GREEN}${C_BOLD}HEALTHY${C_RESET}: no known bug signatures matched\n"
+    fi
+    printf "  ${C_DIM}Scan completed in %ds at %s${C_RESET}\n" "$ELAPSED" "$(date '+%H:%M:%S')"
+    chart_findings
+fi
+
+# ---------- JSON output ----------
+if [[ $JSON_OUT -eq 1 ]]; then
+    [[ -n "${_JSON_FD4:-}" ]] && exec 1>&4
+    printf '{"script":"bugz","host":"%s","timestamp":"%s","since":"%s","category":"%s","lines_scanned":%s,"bugs_found":%d,"critical":%d,"warnings":%d,"bugs":[' \
+        "$HOSTNAME_SHORT" "$TIMESTAMP" "$SINCE" "$CATEGORY" "$TOTAL_LINES" \
+        "$FOUND_COUNT" "$CRIT_COUNT" "$WARN_COUNT"
+    first=1
+    while IFS=$'\t' read -r _id _count _sample; do
+        [[ -z "$_id" ]] && continue
+        _meta=$(bugsig_meta "$_id")
+        _cat="${_meta%%$'\t'*}"; _rest="${_meta#*$'\t'}"
+        _sev="${_rest%%$'\t'*}"; _rest2="${_rest#*$'\t'}"
+        _title="${_rest2%%$'\t'*}"; _fix="${_rest2#*$'\t'}"
+        [[ $first -eq 0 ]] && printf ','
+        first=0
+        printf '{"id":"%s","category":"%s","severity":"%s","title":"%s","count":%s,"sample":"%s","fix":"%s"}' \
+            "$_id" "$_cat" "$_sev" "$(json_escape "$_title")" "$_count" \
+            "$(json_escape "$_sample")" "$(json_escape "$_fix")"
+    done <<< "$SCAN_OUT"
+    printf '],"warnings":%d,"critical":%d,"exit":%d}\n' "$WARNINGS" "$CRITICAL" "$EXIT"
+    exec 1>&2
+fi
+
+# ---------- Run Comparison Finalize ----------
+if declare -f run_comparison_finalize >/dev/null 2>&1; then run_comparison_finalize 2>/dev/null; fi
+
+# ---------- AI verdict (opt-in via --ai) ----------
+if [[ "${AI_VERDICT:-}" == "1" ]]; then
+    ai_emit_verdict "summary" "bugz complete: found=$FOUND_COUNT critical=$CRIT_COUNT warnings=$WARN_COUNT lines=$TOTAL_LINES category=$CATEGORY" 2>/dev/null || true
+fi
+
+exit $EXIT

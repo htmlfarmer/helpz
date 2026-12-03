@@ -774,6 +774,9 @@ tag_rec "diskz" "Disk/filessystem diagnostic — usage, inodes, I/O stats, SMART
 # networkz — always relevant
 tag_rec "networkz" "Network diagnostic — interfaces, ports, connections, reachability"
 
+# bugz — always relevant: it only reads the journal
+tag_rec "bugz" "Known-bug finder — names the fault in the log and the fix that resolves it"
+
 # wifiz — only when a radio is present
 if $HAS_WIFI; then
     tag_rec "wifiz" "Wi-Fi diagnostic — adapter specs, signal, rfkill, channel congestion, connectivity"
@@ -916,6 +919,7 @@ echo -e "  ${CYAN}${BOLD}Network Security:${NC}"
 rec "Run ${YELLOW}${BOLD}networkz${NC} — audit open ports, connections, DNS, and reachability"
 if $HAS_WIFI; then
     rec "Run ${YELLOW}${BOLD}wifiz${NC} — Wi-Fi hardware, signal quality, neighbour congestion and connectivity"
+    rec "Run ${YELLOW}${BOLD}bugz${NC} — name the known fault behind the log errors, and the fix"
 fi
 
 if $HAS_FIREWALL; then

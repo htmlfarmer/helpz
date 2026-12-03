@@ -730,7 +730,12 @@ pg_show_section() {   # pg_show_section <index>
 }
 
 pg_show_menu_item() {   # pg_show_menu_item <index>
-    local i="$1" f="menu-${PG_MENU_KEYS[i]}.txt"
+    # Two separate local statements on purpose: in one statement bash
+    # expands every word BEFORE assigning any of them, so a single
+    # local i=... f=... line would build f from the OLD value of i -
+    # every key past the first would open the first item's file.
+    local i="$1"
+    local f="menu-${PG_MENU_KEYS[i]}.txt"
     printf '\n  %s━━ %s ━━%s\n' "$PG_ACC" "${PG_MENU_LABELS[i]}" "$PG_RESET"
     if [[ -s "$PG_TMP/$f" ]]; then cat "$PG_TMP/$f"; printf '\n'; return 0; fi
     # it was launched when the page was drawn — give it a moment, then say so

@@ -22,6 +22,8 @@
 #   ./logz --tail                    # Last 50 raw error lines
 #   ./logz --no-color                # Plain output
 #   ./logz --top 20                  # Top recurring messages (default 10)
+#   ./logz --wifi                    # Only wireless faults (same as [w])
+#   ./logz --net                     # Only network faults (same as [n])
 #   ./logz --json                    # Machine-readable summary
 #
 # --last accepts: NUM followed by unit suffix
@@ -48,6 +50,9 @@ TAIL_MODE=0
 NO_COLOR=0
 JSON_OUT=0
 TOP_N=10
+# FOCUS: "" (everything) | wifi | net - narrows the report to one
+# subsystem. The page menu exposes the same two views as [w] and [n].
+FOCUS=""
 HOSTNAME_SHORT=$(hostname -s 2>/dev/null || echo "host")
 SCRIPT_VERSION="1.0.0"
 
@@ -78,6 +83,10 @@ while [[ $i -lt $# ]]; do
                  if [[ -z "$_pv" ]]; then printf "logz: bad --last value '%s' (%s)\n" "${ARGS[$i]:-}" "$(duration_hint)" >&2; exit 64; fi
                  SINCE="$_pv"; SINCE_SET=1 ;;
     --tail)      TAIL_MODE=1 ;;
+    --cache=*)    JOURNAL_CACHE="${arg#--cache=}" ;;
+    --cache)      i=$((i+1)); JOURNAL_CACHE="${ARGS[$i]:-}" ;;
+    --wifi|--wireless) FOCUS="wifi" ;;
+    --net|--network)   FOCUS="net" ;;
     --no-color)  NO_COLOR=1 ;;
         --json)
             JSON_OUT=1
@@ -118,6 +127,8 @@ USAGE
   ./logz --tail                    Last 50 raw error lines
   ./logz --no-color                Plain output
   ./logz --top 20                  Top recurring messages (default 10)
+  ./logz --wifi                    Only wireless faults (the [w] view)
+  ./logz --net                     Only network faults (the [n] view)
   ./logz --json                    Machine-readable summary
 
 OPTIONS
@@ -125,6 +136,8 @@ OPTIONS
   --last=DUR      Shorthand duration (5min, 30m, 1hr, 2h, 1d, 1w)
   --tail          Show last 50 raw error lines
   --top[=N]       Top N recurring messages (default 10)
+  --wifi          Only wireless faults (also on the page menu: [w])
+  --net           Only network faults (also on the page menu: [n])
   --no-color      Disable colors
   --json          Output JSON summary
   -h, --help      Show this help
@@ -170,6 +183,10 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh" 2>/dev/null || true
 if [[ -f "$SCRIPT_DIR/lib/run_comparison.sh" ]]; then source "$SCRIPT_DIR/lib/run_comparison.sh"; fi
+# The known-bug signature catalog: one source of truth for "which known
+# fault is this?", shared with bugz and wifiz.
+# shellcheck source=lib/bugsig.sh
+[[ -r "$SCRIPT_DIR/lib/bugsig.sh" ]] && source "$SCRIPT_DIR/lib/bugsig.sh"
 if [[ "${AI_VERDICT:-}" == "1" ]]; then
     # shellcheck source=lib/ai.sh
     source "$SCRIPT_DIR/lib/ai.sh" 2>/dev/null || true
@@ -446,8 +463,7 @@ fi
 # Built now, with $SUDO already decided, so the cache carries the FULL
 # journal when root is available — count_journal()/run_journal() below read
 # it for OOM, panics, segfaults, SSH auth and disk checks.
-JOURNAL_CACHE=""
-if [[ $HAVE_JOURNALCTL -eq 1 ]]; then
+if [[ -z "${JOURNAL_CACHE:-}" && $HAVE_JOURNALCTL -eq 1 ]]; then
     JOURNAL_CACHE=$(mktemp -p "${TMPDIR:-/tmp}" 2>/dev/null || mktemp)
     # EXIT, not RETURN: a top-level RETURN trap never fires for a script
     # (only for sourced files/functions), so every run used to leak its
@@ -465,6 +481,122 @@ if [[ $HAVE_JOURNALCTL -eq 1 ]]; then
     # suite's own sudo-probe noise in the TOP RECURRING table and in every
     # count that goes through the cache.
     "${cmd[@]}" 2>/dev/null | grep -vaE "$SUDO_NOISE" > "$JOURNAL_CACHE" || true
+fi
+
+# ============================================================================
+# SECTION 0: Focused fault views — wireless [w] and network [n]
+# ----------------------------------------------------------------------------
+# The generic sections below say "there were 14 errors". These two say
+# WHICH KNOWN faults those errors were, by name, with the fix.
+#
+# Both are driven by the shared catalog in lib/bugsig.sh, so the answer
+# here matches what bugz finds and what wifiz names — one truth, three
+# places it is shown.
+#
+# The wireless view is the one that matters most: the adapter is there,
+# the driver is loaded, the radio is unblocked, and the link still will
+# not come up. That failure always leaves a signature behind.
+#
+# The views are computed from the journal cache, and they run BEFORE
+# the general sections: a focused run does one job, and the sections it
+# replaces are exactly the work it would otherwise repeat.
+# ============================================================================
+
+# logz_focus_text <category> <title> [record]
+#   Prints the focused report for <category>. With "record" the
+#   findings are also logged as findings, so the verdict and the exit
+#   code reflect them.
+logz_focus_text() {
+    local cat="$1" title="$2" record="${3:-0}"
+    local found=0 id count sample meta c sev rest rest2 f_title fix
+
+    if [[ -z "${JOURNAL_CACHE:-}" || ! -s "${JOURNAL_CACHE}" ]]; then
+        info "no journal available to scan (needs root/sudo for the system journal)"
+        return 0
+    fi
+
+    while IFS=$'\t' read -r id count sample; do
+        [[ -z "$id" ]] && continue
+        meta=$(bugsig_meta "$id")
+        [[ -z "$meta" ]] && continue
+        c="${meta%%$'\t'*}"; rest="${meta#*$'\t'}"
+        sev="${rest%%$'\t'*}"; rest2="${rest#*$'\t'}"
+        f_title="${rest2%%$'\t'*}"; fix="${rest2#*$'\t'}"
+
+        found=$((found + 1))
+
+        if (( record )); then
+            case "$sev" in
+                crit) critf "Fault_$id" "$f_title ($c, ${count}x)" "$fix" ;;
+                warn) warnf "Fault_$id" "$f_title ($c, ${count}x)" "$fix" ;;
+                *)    info "$f_title ($c, ${count}x)" ;;
+            esac
+        fi
+
+        if [[ $JSON_OUT -eq 0 ]]; then
+            emit "      ${C_DIM}%s${C_RESET}\n" "$sample"
+            emit "      ${C_GREEN}↳ Fix:${C_RESET} %s\n\n" "$fix"
+        fi
+    done < <(bugsig_scan "$JOURNAL_CACHE" "$cat")
+
+    if (( found == 0 )); then
+        ok "no known $title faults in this window"
+        info "${C_DIM}the log can still hold errors this catalog does not know: ./bugz --list${C_RESET}"
+    else
+        info "${C_BOLD}$found${C_RESET} known $title fault(s) in this window"
+    fi
+    FOCUS_FOUND=$found
+    return 0
+}
+
+if [[ -n "$FOCUS" ]]; then
+    FOCUS_FOUND=0
+    if [[ "$FOCUS" == "wifi" ]]; then
+        section "WIRELESS FAULTS"
+        logz_focus_text wifi wireless 1
+    else
+        section "NETWORK FAULTS"
+        logz_focus_text net network 1
+    fi
+
+    if [[ $JSON_OUT -eq 0 ]]; then
+        section "WHAT TO DO NEXT"
+        if [[ "$FOCUS" == "wifi" ]]; then
+            echo "• Live Wi-Fi state (signal, channel, rfkill, driver): ${C_BOLD}./wifiz${C_RESET}"
+            echo "• The same probe on another machine: ${C_BOLD}./wifiz --remote <host>${C_RESET}"
+            echo "• Every known bug, all subsystems: ${C_BOLD}./bugz${C_RESET}"
+        else
+            echo "• Live network state (interfaces, DNS, routes): ${C_BOLD}./networkz${C_RESET}"
+            echo "• Name resolution in detail: ${C_BOLD}./dnsz${C_RESET}"
+            echo "• Every known bug, all subsystems: ${C_BOLD}./bugz${C_RESET}"
+        fi
+    fi
+
+    # A focused run answers one question, so it ends there.
+    if [[ $JSON_OUT -eq 0 ]]; then
+        printf "\n${C_DIM}Scan completed in %ss at %s${C_RESET}\n\n" \
+            "$(( $(date +%s) - START_TIME ))" "$(date '+%H:%M:%S')"
+        chart_findings
+    fi
+
+    if [[ $JSON_OUT -eq 1 ]]; then
+        [[ -n "${_JSON_FD4:-}" ]] && exec 1>&4
+        exec 3>&1
+        exec 1>/dev/null
+        exec 1>&2
+        printf '{"timestamp":"%s","hostname":"%s","since":"%s","focus":"%s","faults":%d,"warnings":%d,"critical":%d,"verdict":"%s"}\n' \
+            "$TIMESTAMP" "$HOSTNAME_SHORT" "$WIN_LABEL" "$FOCUS" "$FOCUS_FOUND" \
+            "$WARNINGS" "$CRITICAL" \
+            "$( (( CRITICAL > 0 )) && echo critical || { (( WARNINGS > 0 )) && echo warning || echo healthy; } )"
+        exec 1>&3
+        exec 3>&-
+    fi
+
+    if declare -f run_comparison_finalize >/dev/null 2>&1; then run_comparison_finalize 2>/dev/null; fi
+    if [[ "${AI_VERDICT:-}" == "1" ]]; then
+        ai_emit_verdict "top_issue" "logz focus=$FOCUS faults=$FOCUS_FOUND warnings=$WARNINGS critical=$CRITICAL" 2>/dev/null || true
+    fi
+    exit $(( CRITICAL > 0 ? 2 : ( WARNINGS > 0 ? 1 : 0 ) ))
 fi
 
 # ============================================================================
@@ -1487,6 +1619,31 @@ REC_FILE=$(mktemp)
 # from the commands that belong to it.
 sed 's/^/  /' "$REC_FILE"
 rm -f "$REC_FILE"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE MENU ITEMS (lib/page.sh)
+#
+# [w] = wireless faults, [n] = network faults. Both run the focused
+# scan in the background while the reader is still on the page, so the
+# key answers instantly.
+#
+# The child gets PAGE_MODE=0 and --no-color: it writes plain text into
+# a file that the menu then prints, and a nested page would be
+# nonsense.
+# --------------------------------------------------------------------------
+if [[ "${PG_ACTIVE:-0}" -eq 1 ]]; then
+    # Compute both focused views now, while the journal cache is still
+    # on disk, and let the menu keys print them. A child process
+    # cannot do this: logz's EXIT trap removes the cache before the
+    # page is drawn, so the child would find nothing there.
+    _logz_tmp="${PG_TMP:-}"
+    if [[ -n "$_logz_tmp" && -d "$_logz_tmp" ]]; then
+        logz_focus_text wifi wireless 0 > "$_logz_tmp/wifi-view.txt" 2>/dev/null
+        logz_focus_text net network 0 > "$_logz_tmp/net-view.txt" 2>/dev/null
+        pg_menu_item "w" "wifi faults" "cat '$_logz_tmp/wifi-view.txt'"
+        pg_menu_item "n" "net faults" "cat '$_logz_tmp/net-view.txt'"
+    fi
+fi
 
 # --------------------------------------------------------------------------
 # ONE-PAGE KPIs (lib/page.sh) — the numbers the verdict is built from.
