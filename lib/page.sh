@@ -40,7 +40,7 @@ _PAGE_SH_LOADED=1
 # ---------------------------------------------------------------------------
 PG_ACTION_TOOLS=" pushz pullz clonez installz setupz cleanupz bootablez runz
                   allz timingz benchmarkz testz livez checkz chartz searchz
-                  studyz aiz kernelz hardenz abusez serverz "
+                  studyz aiz kernelz hardenz abusez serverz temperaturez "
 
 # ---------- state ----------------------------------------------------------
 PG_ACTIVE=0        # 1 = this run is paged

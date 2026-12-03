@@ -100,6 +100,7 @@ terminal gets more. See [PAGE-MODE.md](PAGE-MODE.md) for the internals.
 | `sqlz` | PostgreSQL cluster diagnostic |
 | `sshauditz` | SSH Configuration & Authorized Keys Security Auditor |
 | `studyz` | AI-Powered Security Study |
+| `temperaturez` | Every temperature on the box: hwmon, BIOS DMI probes (incl. Ambient), GPU, drives, air pressure |
 | `testz` | Self-test for the suite: does every tool still behave? |
 | `threadz` | System Thread Activity & Deep Kernel Thread Analysis |
 | `timingz` | Benchmark each security script and show a detailed usage guide. |

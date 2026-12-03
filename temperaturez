@@ -1,0 +1,554 @@
+#!/usr/bin/env bash
+
+# shellcheck source=.helpz_log.sh
+. "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/.helpz_log.sh"
+# ============================================================================
+# temperaturez - Every temperature on the box: hwmon, BIOS probes, GPU, drives, air
+# ----------------------------------------------------------------------------
+# The exhaustive temperature inventory. sensorz answers "is my cooling
+# failing?" (throttle ratio, verdict); temperaturez answers "what is the
+# temperature of EVERYTHING" — and hunts for the readings other tools miss:
+#
+#   * /sys/class/hwmon       — every chip, every probe, with the firmware's
+#                              own alarm/crit points (dell_smm's 126 C
+#                              "probe not connected" sentinel is filtered)
+#   * dmidecode -t 28        — the BIOS's own temperature-probe table:
+#                              CPU Thermal, PCH, VR and — on Dell OptiPlex —
+#                              a real AMBIENT probe (needs root)
+#   * /sys/class/thermal     — ACPI thermal zones
+#   * air & pressure         — IIO ambient/pressure/humidity sensors when
+#                              the board has them (BME280 etc); honest
+#                              "not present" on desktops that lack one
+#   * GPU                    — NVIDIA via nvidia-smi, AMD/Intel via hwmon
+#   * drives                 — NVMe through hwmon; SATA via smartctl (root)
+#   * fans                   — RPM against the firmware's max, so a stalled
+#                              fan is visible next to the temps it fails to cool
+#
+# Requires: nothing (pure /sys reads; degrades gracefully)
+# Optional: dmidecode (root) for the BIOS probe table, smartctl (root),
+#           lm-sensors + nvme-cli for detail — temperaturez --install
+#
+# Usage:
+#   ./temperaturez                 Full inventory (default)
+#   ./temperaturez --install       apt install lm-sensors nvme-cli smartmontools + sensors-detect
+#   ./temperaturez --watch 5       Re-read every 5s (Ctrl+C to stop)
+#   ./temperaturez --json          Machine-readable summary
+#   ./temperaturez --no-color      Plain output
+#
+# Exit: 0 all within limits · 1 over an alarm point · 2 at/over critical
+# ============================================================================
+
+set -o pipefail
+ARGS=("$@")   # emit_verdict's --watch loop re-execs "$0" "${ARGS[@]}"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
+# ---------- Args ----------
+COMMAND="check"
+case "${1:-}" in
+    check)        shift ;;
+    --install)    COMMAND="install"; shift ;;
+    -h|--help)    COMMAND="help" ;;
+    ""|-*) ;;
+    *) printf 'temperaturez: unknown command "%s" (try --help)\n' "$1" >&2; exit 64 ;;
+esac
+
+WATCH_INTERVAL=0
+DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --json)
+            JSON_OUT=1
+            exec 4>&1 1>&2
+            _JSON_FD4=1
+            ;;
+        --watch)    shift; WATCH_INTERVAL="${1:-5}" ;;
+        --watch=*)  WATCH_INTERVAL="${1#--watch=}" ;;
+        --dry-run)  DRY_RUN=1 ;;
+        --no-color) NO_COLOR=1; init_colors ;;
+        # page-mode flags are suite-wide; this tool prints its full
+        # inventory (it is registered as an action tool) — accept, no-op.
+        --page|--brief|-a|--all|-v|--verbose) ;;
+        -h|--help)  COMMAND="help" ;;
+        *) printf 'temperaturez: unknown option %s (try --help)\n' "$1" >&2; exit 64 ;;
+    esac
+    shift
+done
+
+[[ "$COMMAND" != "help" ]] && add_json_field mode "$COMMAND"
+
+show_help() {
+    cat <<'EOF'
+temperaturez — every temperature on the box
+
+  ./temperaturez                 Full inventory (default)
+  ./temperaturez --install       Install the sensor stack (lm-sensors,
+                                 nvme-cli, smartmontools) + sensors-detect
+  ./temperaturez --watch 5       Re-read every 5 seconds
+  ./temperaturez --json          Machine-readable summary
+  ./temperaturez --no-color      Plain output
+
+WHAT IT READS
+  hwmon            every chip/probe in /sys/class/hwmon, judged against
+                   the firmware's own alarm/crit points (dell_smm's
+                   126 C "not connected" sentinel is filtered out)
+  BIOS probes      dmidecode -t 28 — the SMBIOS temperature-probe table.
+                   Dell OptiPlex boards list a real AMBIENT probe here.
+                   Needs root: sudo temperaturez
+  air & pressure   IIO ambient/pressure/humidity (BME280-class sensors);
+                   desktops usually have none — it says so honestly
+  GPU              NVIDIA via nvidia-smi, AMD/Intel via hwmon
+  drives           NVMe via hwmon; SATA via smartctl (root)
+  fans             RPM vs firmware max — stalled fans next to their temps
+
+WHY IT EXISTS (vs sensorz)
+  sensorz  → health verdict: throttle ratio, is cooling failing
+  temperaturez → the complete list of every reading, every source,
+                 including the ones the BIOS knows about but the OS
+                 barely exposes
+
+Exit: 0 within limits · 1 past an alarm point · 2 at/over critical
+EOF
+}
+
+# ---------- Collectors ----------
+# chip|label|millidegrees|alarm|crit   (alarm/crit may be empty)
+collect_hwmon() {
+    local h name lbl f mv mx cr
+    for h in /sys/class/hwmon/hwmon*; do
+        [[ -d "$h" ]] || continue
+        name=$(cat "$h/name" 2>/dev/null || echo "hwmon")
+        for f in "$h"/temp*_input; do
+            [[ -f "$f" ]] || continue
+            mv=$(cat "$f" 2>/dev/null) || continue
+            [[ "$mv" =~ ^[0-9]+$ ]] || continue
+            (( mv <= 0 )) && continue
+            # dell_smm reports 0 or exactly 126000 for a probe the firmware
+            # never wired — a phantom that would read 126 C on an idle box.
+            if [[ "$name" == "dell_smm" ]] && (( mv >= 126000 )); then
+                continue
+            fi
+            lbl=$(cat "${f%_input}_label" 2>/dev/null || basename "${f%_input}")
+            mx=$(cat "${f%_input}_max" 2>/dev/null || echo "")
+            cr=$(cat "${f%_input}_crit" 2>/dev/null || echo "")
+            printf '%s|%s|%s|%s|%s\n' "$name" "$lbl" "$mv" "$mx" "$cr"
+        done
+    done
+}
+
+# type|millidegrees
+collect_zones() {
+    local z ty tp
+    for z in /sys/class/thermal/thermal_zone*/; do
+        [[ -d "$z" ]] || continue
+        ty=$(cat "$z/type" 2>/dev/null || echo "zone")
+        tp=$(cat "$z/temp" 2>/dev/null) || continue
+        [[ "$tp" =~ ^-?[0-9]+$ ]] || continue
+        (( tp <= 0 )) && continue
+        printf '%s|%s\n' "$ty" "$tp"
+    done
+}
+
+# desc|location|status|nominal   (SMBIOS type 28 — needs root)
+collect_dmi_probes() {
+    local dmi=""
+    if [[ $EUID -eq 0 ]] && command -v dmidecode >/dev/null 2>&1; then
+        dmi=$(dmidecode -t 28 2>/dev/null)
+    elif command -v dmidecode >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        dmi=$(sudo -n dmidecode -t 28 2>/dev/null)
+    else
+        return 1
+    fi
+    [[ -z "$dmi" ]] && return 1
+    awk '
+        /^Handle/ { if (d != "") printf "%s|%s|%s|%s\n", d, l, s, n; d=l=s=n="" }
+        /^\tDescription:/     { sub(/^[^:]*: /, ""); d = $0 }
+        /^\tLocation:/        { sub(/^[^:]*: /, ""); l = $0 }
+        /^\tStatus:/          { sub(/^[^:]*: /, ""); s = $0 }
+        /^\tNominal Value:/   { sub(/^[^:]*: /, ""); n = $0 }
+        END { if (d != "") printf "%s|%s|%s|%s\n", d, l, s, n }
+    ' <<<"$dmi"
+}
+
+# Air & pressure from IIO (BME280-class): returns "temp_c|pressure_hpa|hum_pct"
+# with empty fields for what the board lacks. Desktops usually lack all three.
+collect_iio_air() {
+    local dir raw scale v t="" p="" hm=""
+    for dir in /sys/bus/iio/devices/iio:device*; do
+        [[ -d "$dir" ]] || continue
+        if [[ -z "$t" && -f "$dir/in_temp_input" ]]; then
+            raw=$(cat "$dir/in_temp_input" 2>/dev/null)
+            scale=$(cat "$dir/in_temp_scale" 2>/dev/null || echo 0.001)
+            [[ "$raw" =~ ^-?[0-9]+$ ]] && t=$(awk -v r="$raw" -v s="$scale" 'BEGIN{printf "%.1f", r*s}')
+        fi
+        if [[ -z "$p" && -f "$dir/in_pressure_input" ]]; then
+            raw=$(cat "$dir/in_pressure_input" 2>/dev/null)
+            scale=$(cat "$dir/in_pressure_scale" 2>/dev/null || echo 1)
+            if [[ "$raw" =~ ^[0-9]+$ ]]; then
+                v=$(awk -v r="$raw" -v s="$scale" 'BEGIN{printf "%.0f", r*s}')   # Pa
+                # Pa → hPa; guard the µPa drivers (would read 1013250 hPa)
+                if (( v > 2000000 )); then v=$(( v / 1000000 )); fi
+                p=$(awk -v pa="$v" 'BEGIN{printf "%.1f", pa/100}')
+            fi
+        fi
+        if [[ -z "$hm" && -f "$dir/in_humidityrelative_input" ]]; then
+            raw=$(cat "$dir/in_humidityrelative_input" 2>/dev/null)
+            scale=$(cat "$dir/in_humidityrelative_scale" 2>/dev/null || echo 0.01)
+            [[ "$raw" =~ ^[0-9]+$ ]] && hm=$(awk -v r="$raw" -v s="$scale" 'BEGIN{printf "%.0f", r*s}')
+        fi
+    done
+    [[ -z "$t$p$hm" ]] && return 1
+    printf '%s|%s|%s\n' "$t" "$p" "$hm"
+}
+
+# temp,util   — NVIDIA first, then AMD/Intel hwmon (same fix as sensorz)
+collect_gpu() {
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        local out
+        out=$(nvidia-smi --query-gpu=temperature.gpu,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1)
+        [[ -n "$out" ]] && { printf '%s\n' "$out"; return 0; }
+    fi
+    local h name t util
+    for h in /sys/class/hwmon/hwmon*; do
+        name=$(cat "$h/name" 2>/dev/null) || continue
+        case "$name" in
+            amdgpu|radeon|i915|xe)
+                t=$(cat "$h/temp1_input" 2>/dev/null) || continue
+                [[ "$t" =~ ^[0-9]+$ ]] && (( t > 0 )) || continue
+                util=$(cat "$h/device/gpu_busy_percent" 2>/dev/null \
+                    || cat "$h/gpu_busy_percent" 2>/dev/null || echo "")
+                printf '%d,%s\n' $((t / 1000)) "$util"
+                return 0 ;;
+        esac
+    done
+    return 0
+}
+
+# dev|temp_c   — smartctl for SATA/SCSI (root + smartmontools)
+collect_drive_temps() {
+    command -v smartctl >/dev/null 2>&1 || return 1
+    [[ $EUID -eq 0 ]] || sudo -n true 2>/dev/null || return 1
+    local sbin dev t run=""
+    [[ $EUID -eq 0 ]] || run="sudo -n"
+    for sbin in /sys/block/sd* /sys/block/nvme*; do
+        [[ -e "$sbin/device/model" || -d "$sbin" ]] || continue
+        dev="/dev/${sbin##*/}"
+        [[ -b "$dev" ]] || continue
+        t=$($run smartctl -A "$dev" 2>/dev/null \
+            | awk '/Temperature:|Temperature_Celsius|Airflow_Temperature_Cel/ {for(i=1;i<=NF;i++) if ($i+0>0) {print $i; exit}}')
+        [[ -n "$t" ]] && printf '%s|%s\n' "${dev##*/}" "$t"
+    done
+}
+
+# chip|label|rpm|max
+collect_fans() {
+    local h name f lbl rpm fmax
+    for h in /sys/class/hwmon/hwmon*; do
+        [[ -d "$h" ]] || continue
+        name=$(cat "$h/name" 2>/dev/null || echo "hwmon")
+        for f in "$h"/fan*_input; do
+            [[ -f "$f" ]] || continue
+            rpm=$(cat "$f" 2>/dev/null) || continue
+            [[ "$rpm" =~ ^[0-9]+$ ]] || continue
+            lbl=$(cat "${f%_input}_label" 2>/dev/null || basename "${f%_input}")
+            fmax=$(cat "${f%_input}_max" 2>/dev/null || echo 0)
+            printf '%s|%s|%s|%s\n' "$name" "$lbl" "$rpm" "$fmax"
+        done
+    done
+}
+
+# ---------- Threshold judging (firmware trips first, then sane fallback) ----------
+declare -A _SEEN_T=()
+judge() {   # judge <label> <c> <alarm_c> <crit_c>
+    local lbl="$1" t="$2" trip="${3:-0}" crit="${4:-0}"
+    [[ "$t" =~ ^[0-9]+$ ]] || return 0
+    local key="${lbl}|${t}"
+    [[ -n "${_SEEN_T[$key]:-}" ]] && return 0
+    _SEEN_T[$key]=1
+    if (( crit > 0 && t >= crit )); then
+        critf "Temperature" "$lbl at ${t}C — at/over the ${crit}C critical point" \
+              "cooling cannot reject the heat: fans, dust, paste, mount pressure"
+        return 0
+    fi
+    if (( trip > 0 )); then
+        if (( t >= trip )); then
+            warnf "Temperature" "$lbl at ${t}C — past the ${trip}C alarm point" \
+                  "watch it; sensorz shows whether it is throttling yet"
+        elif (( t >= trip - 10 )); then
+            warnf "Temperature" "$lbl at ${t}C — only $((trip - t))C below the ${trip}C alarm" \
+                  "headroom is thin; check airflow"
+        fi
+    else
+        # No firmware trip: conventional guidance (same as sensorz).
+        if (( t >= 90 )); then
+            critf "Temperature" "$lbl at ${t}C (no trip point reported)"
+        elif (( t >= 80 )); then
+            warnf "Temperature" "$lbl at ${t}C (no trip point reported)"
+        fi
+    fi
+}
+
+# ---------- Install ----------
+do_install() {
+    section "INSTALL SENSOR STACK"
+    if [[ $EUID -ne 0 ]]; then
+        critf "Privileges" "installing packages needs root" \
+              "run: sudo temperaturez --install"
+        emit_verdict
+    fi
+    local pkgs=(lm-sensors nvme-cli smartmontools)
+    if ! command -v apt-get >/dev/null 2>&1; then
+        critf "missing_tool" "apt-get not found — install manually" \
+              "your package manager: ${pkgs[*]}"
+        emit_verdict
+    fi
+    if (( DRY_RUN )); then
+        info "would run: apt-get install -y ${pkgs[*]}"
+        info "would run: sensors-detect --auto"
+        emit_verdict
+    fi
+    info "installing: ${pkgs[*]}"
+    if DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"; then
+        ok "packages installed"
+    else
+        critf "missing_tool" "apt-get failed — nothing may have been installed" \
+              "read the apt output above, fix it, re-run: sudo temperaturez --install"
+        emit_verdict
+    fi
+    # sensors-detect probes i2c buses and LOADS the driver modules that
+    # expose the rest of the board's sensors — this is where the extra
+    # chips come from. --auto answers every prompt with its default.
+    if command -v sensors-detect >/dev/null 2>&1 || [[ -x /usr/sbin/sensors-detect ]]; then
+        info "probing i2c buses (sensors-detect --auto) — this loads sensor modules"
+        if sensors-detect --auto >/dev/null 2>&1 || sudo -n sensors-detect --auto >/dev/null 2>&1; then
+            ok "sensor probe complete — re-run temperaturez to see every chip"
+        else
+            warn "sensors-detect returned non-zero — some probes may need: sudo sensors-detect"
+        fi
+    else
+        warn "sensors-detect not found even after install" "check lm-sensors package"
+    fi
+    emit_verdict
+}
+
+# ---------- Main check ----------
+do_check() {
+    _SEEN_T=()
+    local hwmon_rows zones_rows
+    hwmon_rows=$(collect_hwmon)
+    zones_rows=$(collect_zones)
+
+    section "COVERAGE"
+    local n_chips n_probes n_zones
+    n_chips=$(awk -F'|' '{print $1}' <<<"$hwmon_rows" | sort -u | grep -c . || true)
+    n_probes=$(grep -c . <<<"$hwmon_rows" || true)
+    n_zones=$(grep -c . <<<"$zones_rows" || true)
+    kpi "hwmon"     "$n_chips chip(s), $n_probes probe(s)"
+    kpi "acpi zones" "$n_zones"
+    if command -v dmidecode >/dev/null 2>&1; then
+        if [[ $EUID -eq 0 ]] || sudo -n true 2>/dev/null; then
+            kpi "bios probes" "readable (dmidecode)"
+        else
+            kpi "bios probes" "root needed — sudo temperaturez"
+        fi
+    else
+        kpi "bios probes" "dmidecode not installed"
+    fi
+    [[ -d /sys/bus/iio/devices/iio:device0 ]] \
+        && kpi "iio air"    "present" \
+        || kpi "iio air"    "no on-board sensor"
+    kpi "host" "$HOSTNAME_SHORT  kernel $(uname -r)"
+
+    # ---------- air & pressure: the readings people actually want ----------
+    section "AIR & PRESSURE"
+    local air amb_guess=""
+    air=$(collect_iio_air)
+    if [[ -n "$air" ]]; then
+        IFS='|' read -r a_t a_p a_h <<<"$air"
+        [[ -n "$a_t" ]] && { emit "  air (IIO sensor)  %b%s C%s\n" "$C_BOLD" "$a_t" "$C_RESET"; add_json_field air_c "$a_t" 1; }
+        [[ -n "$a_p" ]] && { emit "  pressure         %b%s hPa%s\n" "$C_BOLD" "$a_p" "$C_RESET"; add_json_field pressure_hpa "$a_p" 1; }
+        [[ -n "$a_h" ]] && { emit "  humidity         %b%s %% %s\n" "$C_BOLD" "$a_h" "$C_RESET"; add_json_field humidity_pct "$a_h" 1; }
+    else
+        info "no IIO air/pressure/humidity sensor on this board"
+        info "desktops rarely ship one — a BME280 on GPIO/USB would appear as /sys/bus/iio/.../in_pressure_input"
+    fi
+    # Chassis air proxy: acpitz is the board's case-air sensor; among the
+    # unlabeled dell_smm probes the coldest stable one tracks the room.
+    local row chip lbl mv mx cr
+    while IFS='|' read -r chip lbl mv mx cr; do
+        [[ -z "$chip" ]] && continue
+        if [[ "$chip" == "acpitz" ]]; then
+            amb_guess=$(( mv / 1000 ))
+            break
+        fi
+    done <<<"$hwmon_rows"
+    if [[ -z "$amb_guess" ]]; then
+        local cold=""
+        while IFS='|' read -r chip lbl mv mx cr; do
+            [[ "$chip" == "dell_smm" || "$chip" == *"board"* ]] || continue
+            [[ -z "$cold" || "$mv" -lt "$cold" ]] && cold="$mv"
+        done <<<"$hwmon_rows"
+        [[ -n "$cold" ]] && amb_guess=$(( cold / 1000 ))
+    fi
+    if [[ -n "$amb_guess" ]]; then
+        emit "  air (proxied)    %b%s C%s  ${C_DIM}— acpitz/coldest board probe, tracks room air%s\n" \
+            "$C_BOLD" "$amb_guess" "$C_RESET" "$C_RESET"
+        add_json_field ambient_c "$amb_guess" 1
+    fi
+
+    # ---------- BIOS probe table (SMBIOS type 28) ----------
+    section "BIOS TEMPERATURE PROBES (SMBIOS type 28)"
+    local dmi_rows
+    if dmi_rows=$(collect_dmi_probes); then
+        table_begin "probe" "location" "status" "nominal"
+        local d l s n amb_seen=0
+        while IFS='|' read -r d l s n; do
+            [[ -z "$d" ]] && continue
+            table_row "$d" "$l" "$s" "$n"
+            [[ "$d" == *[Aa]mbient* ]] && amb_seen=1
+        done <<<"$dmi_rows"
+        table_end
+        if (( amb_seen )); then
+            info "this board's BIOS declares a real AMBIENT probe (live value: see air line above)"
+            add_json_field bios_ambient_probe "true" 1
+        fi
+        info "SMBIOS lists probes and nominal values, not live readings — live values are in the hwmon table"
+    else
+        info "run with root for the BIOS probe table: sudo temperaturez"
+        info "  (dmidecode -t 28 — Dell OptiPlex lists CPU/PCH/VR/Ambient probes)"
+    fi
+
+    # ---------- every hwmon probe ----------
+    section "EVERY SENSOR (hwmon)"
+    local hottest=0 hot_src="" over=0
+    table_begin "chip" "sensor" "C" "alarm" "crit"
+    while IFS='|' read -r chip lbl mv mx cr; do
+        [[ -z "$chip" ]] && continue
+        local c=$(( mv / 1000 ))
+        local mxs="" crs=""
+        [[ "$mx" =~ ^[0-9]+$ ]] && mxs=$(( mx / 1000 ))
+        [[ "$cr" =~ ^[0-9]+$ ]] && crs=$(( cr / 1000 ))
+        table_row "$chip" "$lbl" "$(temp_color "$c")$c${C_RESET}" "${mxs:--}" "${crs:--}"
+        judge "$chip/$lbl" "$c" "${mxs:-0}" "${crs:-0}"
+        if (( c > hottest )); then hottest=$c; hot_src="$chip/$lbl"; fi
+    done <<<"$hwmon_rows"
+    table_end
+
+    # ---------- thermal zones ----------
+    if [[ -n "$zones_rows" ]]; then
+        section "ACPI THERMAL ZONES"
+        table_begin "zone" "C"
+        local ty tp
+        while IFS='|' read -r ty tp; do
+            [[ -z "$ty" ]] && continue
+            table_row "$ty" "$(( tp / 1000 ))"
+        done <<<"$zones_rows"
+        table_end
+    fi
+
+    # ---------- GPU ----------
+    section "GPU"
+    local gpu gtemp gutil
+    gpu=$(collect_gpu)
+    gtemp=$(echo "$gpu" | cut -d, -f1 | tr -d ' ')
+    gutil=$(echo "$gpu" | cut -d, -f2 | tr -d ' ')
+    if [[ "$gtemp" =~ ^[0-9]+$ ]]; then
+        emit "  temperature  %b%s C%s\n" "$(temp_color "$gtemp")" "$gtemp" "$C_RESET"
+        emit "  utilization  %s%%\n" "${gutil:-?}"
+        add_json_field gpu_temp_c "$gtemp" 1
+        judge "GPU" "$gtemp" 83 0
+        (( gtemp > hottest )) && { hottest=$gtemp; hot_src="GPU"; }
+    elif ls /dev/nvidia[0-9]* >/dev/null 2>&1; then
+        warnf "gpu_issue" "GPU present (/dev/nvidia*) but no usable reading" \
+              "driver/lib mismatch — rebuild via DKMS, then reboot"
+    else
+        info "no GPU temperature source (no nvidia-smi, no amdgpu/i915 hwmon)"
+    fi
+
+    # ---------- drives ----------
+    section "DRIVES"
+    local drives_any=0 d t
+    # NVMe reads through hwmon (chip named "nvme") — already in the table;
+    # call it out so its line is not lost among the board chips.
+    local nvme_row
+    nvme_row=$(awk -F'|' '$1=="nvme" {printf "%s %s C\n", $2, int($3/1000); exit}' <<<"$hwmon_rows")
+    if [[ -n "$nvme_row" ]]; then
+        drives_any=1
+        emit "  nvme   %s\n" "$nvme_row"
+        local nt; nt=$(awk -F'|' '$1=="nvme" {print int($3/1000); exit}' <<<"$hwmon_rows")
+        [[ "$nt" =~ ^[0-9]+$ ]] && { judge "NVMe" "$nt" 70 82; (( nt > hottest )) && { hottest=$nt; hot_src="NVMe"; }; }
+    fi
+    if drives_any=$(collect_drive_temps) && [[ -n "$drives_any" ]]; then
+        while IFS='|' read -r d t; do
+            [[ -z "$d" ]] && continue
+            emit "  %-8s %b%s C%s\n" "$d" "$(temp_color "$t")" "$t" "$C_RESET"
+            judge "$d" "$t" 55 70
+            [[ "$t" =~ ^[0-9]+$ ]] && (( t > hottest )) && { hottest=$t; hot_src="$d"; }
+        done <<<"$drives_any"
+    elif ! ls /dev/nvme* >/dev/null 2>&1 && [[ -z "$nvme_row" ]]; then
+        if ! command -v smartctl >/dev/null 2>&1; then
+            info "no smartctl — SATA drive temps skipped (temperaturez --install adds it)"
+        elif [[ $EUID -ne 0 ]] && ! sudo -n true 2>/dev/null; then
+            info "drive temps need root: sudo temperaturez"
+        else
+            info "no drive temperature data returned (drive may not support SMART)"
+        fi
+    fi
+
+    # ---------- fans ----------
+    local fans_rows
+    fans_rows=$(collect_fans)
+    if [[ -n "$fans_rows" ]]; then
+        section "FANS"
+        table_begin "chip" "fan" "rpm" "max"
+        local fr rl rm
+        while IFS='|' read -r chip lbl rl rm; do
+            [[ -z "$chip" ]] && continue
+            local disp="$rl"
+            if [[ "$rm" =~ ^[0-9]+$ ]] && (( rm > 0 )); then
+                disp="$rl / $rm"
+                if (( rl == 0 )); then
+                    critf "device_issue" "$chip/$lbl is at 0 RPM (stalled fan)" \
+                          "it cannot cool what it sits on — check the header and the fan"
+                elif (( rl * 100 >= rm * 90 )); then
+                    warnf "device_issue" "$chip/$lbl at $rl rpm — ≥90% of max ($rm)" \
+                          "firmware is demanding nearly everything; thermals above decide if it is enough"
+                fi
+            fi
+            table_row "$chip" "$lbl" "$disp" "${rm:--}"
+        done <<<"$fans_rows"
+        table_end
+    fi
+
+    # ---------- verdict ----------
+    if [[ -n "$hot_src" ]]; then
+        section "HOTTEST"
+        kpi "reading" "$hot_src  ${hottest}C"
+        add_json_field hottest_c "$hottest" 1
+        add_json_field hottest_src "$hot_src"
+    fi
+    add_json_field hwmon_chips "$n_chips" 1
+    add_json_field hwmon_probes "$n_probes" 1
+
+    if [[ "$JSON_OUT" == "1" ]]; then
+        # One object, real exit code — emit_verdict would exit 0 in JSON
+        # mode even on CRITICAL (it only computes exit_code in its human
+        # branch), so assemble the object here like sensorz does.
+        local exit_code=0 j=""
+        (( ${#CRITICAL_ISSUES[@]} > 0 )) && exit_code=2
+        (( exit_code == 0 && ${#WARN_ENTRIES[@]} > 0 )) && exit_code=1
+        (( ${#JSON_FIELDS[@]} > 0 )) && j=$(printf '%s,' "${JSON_FIELDS[@]}" | sed 's/,$//')
+        printf '{"tool":"temperaturez","ts":"%s","host":"%s","warnings":%d,"critical":%d,%s}\n' \
+            "$TIMESTAMP" "$HOSTNAME_SHORT" "$WARNINGS" "$CRITICAL" "$j" >&4
+        exit "$exit_code"
+    fi
+    # Human mode: prints VERDICT, runs the watch loop, exits 0/1/2.
+    emit_verdict
+}
+
+case "$COMMAND" in
+    check)   do_check ;;
+    install) do_install ;;
+    help)    show_help; exit 0 ;;
+esac
