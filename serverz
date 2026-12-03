@@ -20,11 +20,15 @@
 # installs the sysctl/limits/journald tuning, pins the CPU governor to
 # performance, and turns on NVIDIA persistence mode. Everything it changes is
 # recorded in ~/.serverz/state so `serverz revert` puts the desktop back.
+# A kernel already packaged into ~/linux-build is installed as part of the
+# same run (compile skipped, GRUB one-shot safety net) — so one command does
+# the whole conversion; --no-kernel opts out of just that step.
 #
 # Usage:
 #   ./serverz check            Read-only readiness report (default)
 #   ./serverz apply            Convert this machine into a headless server
 #   ./serverz apply --dry-run  Show every change first, change nothing
+#   ./serverz apply --no-kernel  Convert but leave ~/linux-build debs alone
 #   ./serverz revert           Undo apply: bring the desktop login back
 #   ./serverz --json           Machine-readable readiness report
 #   ./serverz --no-color       Plain output
@@ -52,6 +56,7 @@ esac
 # --json opens fd 4 HERE, before any output: stdout becomes the human report
 # (redirected to stderr) and fd 4 carries the single JSON object.
 DRY_RUN=0
+NO_KERNEL=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --json)
@@ -60,6 +65,7 @@ while [[ $# -gt 0 ]]; do
             _JSON_FD4=1
             ;;
         --dry-run)  DRY_RUN=1 ;;
+        --no-kernel) NO_KERNEL=1 ;;
         --no-color) NO_COLOR=1; init_colors ;;
         # page-mode flags are suite-wide: serverz is an action tool, so the
         # one-pager never activates — accept the flags as no-ops.
@@ -82,6 +88,7 @@ serverz — server readiness detector & headless-server configurator
   ./serverz check            Read-only readiness report (default)
   ./serverz apply            Convert this machine into a headless server
   ./serverz apply --dry-run  Show every change first, change nothing
+  ./serverz apply --no-kernel  Convert but leave ~/linux-build debs alone
   ./serverz revert           Undo apply: bring the desktop login back
   ./serverz --json           Machine-readable readiness report
   ./serverz --no-color       Plain output
@@ -93,7 +100,9 @@ command that fixes each gap.
 
 apply proves SSH works BEFORE it touches the display manager, then sets:
 multi-user boot, desktop services off, sysctl + nofile + journald tuning,
-CPU governor pinned to performance, NVIDIA persistence on. Every change is
+CPU governor pinned to performance, NVIDIA persistence on. A kernel already
+built into ~/linux-build is installed too (compile skipped, GRUB one-shot
+safety net) — one command does the whole conversion. Every change is
 recorded in ~/.serverz/state so `serverz revert` puts the desktop back.
 
 Exit: 0 ready · 1 gaps · 2 critical (lockout risk)
@@ -392,9 +401,9 @@ do_check() {
         if dpkg-query -W -f='${Status}' "linux-image-$bver" 2>/dev/null | grep -q 'install ok installed'; then
             info "built kernel $bver is installed"
         else
-            info "built kernel $bver waits in ~/linux-build — install with a GRUB safety net:"
-            emit "      ${C_CYAN}kernelz build --apply --ver $upver${C_RESET}\n"
-            suggest_tool kernelz "built kernel $bver waits in ~/linux-build — kernelz build --apply installs it safely"
+            info "built kernel $bver waits in ~/linux-build — 'serverz apply' installs it automatically"
+            emit "      ${C_CYAN}or by hand: kernelz build --apply --ver $upver${C_RESET}\n"
+            suggest_tool serverz "prebuilt kernel $bver in ~/linux-build — serverz apply installs it with a GRUB safety net"
         fi
     fi
     if [[ -f /var/run/reboot-required ]]; then
@@ -574,7 +583,39 @@ SystemMaxUse=500M'
         fi
     done
 
-    # ---- 8. record state so `serverz revert` can undo everything ----
+    # ---- 8. a kernel already packaged into ~/linux-build: install it now ----
+    # One-command conversion means ONE command: a built-but-uninstalled kernel
+    # would otherwise need a separate manual kernelz run people forget. kernelz
+    # skips the compile when the debs exist and wraps the install in its
+    # GRUB one-shot safety net (a bad kernel falls back to this one on the
+    # next boot). --no-kernel opts out; the step is skipped under --dry-run
+    # with the exact command it would run.
+    local k_installed=""
+    if (( NO_KERNEL )); then
+        info "--no-kernel given — prebuilt kernel in ~/linux-build left alone"
+    else
+        local kdeb kupver kupstream
+        kdeb=$(ls -1 "$HOME"/linux-build/linux-image-*_amd64.deb 2>/dev/null | grep -v -- -dbg | tail -1)
+        if [[ -z "$kdeb" ]]; then
+            info "no prebuilt kernel in ~/linux-build — nothing to install"
+        else
+            kupver=$(basename "$kdeb"); kupver=${kupver#linux-image-}; kupver=${kupver%%_*}
+            kupstream=${kupver%-kz}   # kernelz --ver wants the upstream version
+            if dpkg-query -W -f='${Status}' "linux-image-$kupver" 2>/dev/null | grep -q 'install ok installed'; then
+                info "kernel $kupver already installed — nothing to do"
+            elif [[ ! -x "$SCRIPT_DIR/kernelz" ]]; then
+                warnf "Apply" "kernelz not found — kernel $kupver left uninstalled" \
+                             "sudo kernelz build --apply --ver $kupstream"
+            elif run_sudo "install kernel $kupver via kernelz (compile skipped, GRUB one-shot safety net)" \
+                     $SUDO "$SCRIPT_DIR/kernelz" build --apply --ver "$kupstream" -y; then
+                k_installed="$kupver"
+                add_json_field kernel_installed "$kupver"
+                (( DRY_RUN )) || info "new kernel trial-boots on next reboot — if healthy: kernelz verified"
+            fi
+        fi
+    fi
+
+    # ---- 9. record state so `serverz revert` can undo everything ----
     if (( ! DRY_RUN )); then
         local state_dir="$HOME/.serverz" state_file="$HOME/.serverz/state"
         mkdir -p "$state_dir" 2>/dev/null
@@ -584,6 +625,7 @@ SystemMaxUse=500M'
             printf 'dm=%s\n' "$dm_unit"
             printf 'disabled=%s\n' "${DISABLED[*]:-}"
             printf 'nvidia_persistenced_was=%s\n' "${pers_was:-unknown}"
+            printf 'kernel_installed=%s\n' "${k_installed:-}"
             printf 'files=%s\n' "${FILES[*]:-}"
         } > "$state_file" 2>/dev/null; then
             (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]] && chown "$SUDO_USER" "$state_file" 2>/dev/null
@@ -609,7 +651,7 @@ do_revert() {
     fi
 
     local state_file="$HOME/.serverz/state"
-    local target_was="graphical.target" dm="" disabled="" pers_was="" files=""
+    local target_was="graphical.target" dm="" disabled="" pers_was="" files="" kinst=""
     if [[ -r "$state_file" ]]; then
         local k v
         while IFS='=' read -r k v; do
@@ -618,6 +660,7 @@ do_revert() {
                 dm)                      dm="$v" ;;
                 disabled)                disabled="$v" ;;
                 nvidia_persistenced_was) pers_was="$v" ;;
+                kernel_installed)        kinst="$v" ;;
                 files)                   files="$v" ;;
             esac
         done < <(grep -v '^#' "$state_file" 2>/dev/null)
@@ -686,6 +729,8 @@ do_revert() {
     if (( ! DRY_RUN )); then
         rm -f "$state_file" 2>/dev/null
         info "state cleared — the desktop is back (GUI now, and at every boot)"
+        # The kernel stays: reverting the desktop must never touch /boot.
+        [[ -n "$kinst" ]] && info "kernel $kinst stays installed — 'kernelz cleanup' previews removing old kernels"
         info "run serverz check to confirm"
     fi
     emit_verdict
