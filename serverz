@@ -405,10 +405,15 @@ do_check() {
     deb=$(ls -1 "$HOME"/linux-build/linux-image-*_amd64.deb 2>/dev/null | grep -v -- -dbg | tail -1)
     if [[ -n "$deb" ]]; then
         bver=$(basename "$deb"); bver=${bver#linux-image-}; bver=${bver%%_*}
-        # kernelz --ver wants the UPSTREAM version; the build appends -kz itself
-        # (localversion-kernelz), so linux-image-7.3.4-kz → --ver 7.3.4.
-        upver=${bver%-kz}
-        if dpkg-query -W -f='${Status}' "linux-image-$bver" 2>/dev/null | grep -q 'install ok installed'; then
+        # kernelz --ver wants the UPSTREAM version; builds append a
+        # localversion (-kz, or -kz-generic on some boxes) — strip from -kz
+        # onward: 7.3.4-kz-generic → --ver 7.3.4
+        upver=${bver%%-kz*}
+        # Match 'ok installed', NOT 'install ok installed': kernelz PROTECTS
+        # the kernels it installs by putting them on apt hold, and a held
+        # package's ${Status} reads 'hold ok installed' — the narrower match
+        # misdetected an installed kernel as missing (yalla).
+        if dpkg-query -W -f='${Status}' "linux-image-$bver" 2>/dev/null | grep -qE 'ok installed$'; then
             info "built kernel $bver is installed"
         else
             info "built kernel $bver waits in ~/linux-build — 'serverz apply' installs it automatically"
@@ -492,10 +497,31 @@ do_apply() {
         if run_sudo "stop + disable display manager ($dm_unit)" $SUDO systemctl disable --now "$dm_unit"; then
             DISABLED+=("$dm_unit")
         fi
-    elif systemctl cat gdm3.service >/dev/null 2>&1; then
-        if run_sudo "stop + disable gdm3" $SUDO systemctl disable --now gdm3.service; then
-            DISABLED+=(gdm3.service)
+    elif systemctl is-active --quiet gdm3 2>/dev/null; then
+        # display-manager symlink already gone (apply ran before) — just stop
+        # a still-running greeter. disable on the gdm3 ALIAS errors, and
+        # set-default multi-user above already governs every future boot, so
+        # a repeated apply must stay warning-free.
+        run_sudo "stop gdm3 (boot target is already multi-user)" $SUDO systemctl stop gdm3.service
+    fi
+
+    # Desktop crash reporting: on a headless box with no Ubuntu online
+    # account, whoopsie can NEVER upload — apport-autoreport re-fails on
+    # every trigger and pollutes `systemctl --failed` (yalla). Stop the
+    # triggers; revert re-enables them.
+    local apport_units=() au
+    for au in apport-autoreport.timer apport-autoreport.path; do
+        systemctl cat "$au" >/dev/null 2>&1 && apport_units+=("$au")
+    done
+    if (( ${#apport_units[@]} > 0 )); then
+        run_sudo "disable desktop crash reporting (${apport_units[*]})" \
+            $SUDO systemctl disable --now "${apport_units[@]}"
+        DISABLED+=("${apport_units[@]}")
+        if (( ! DRY_RUN )); then
+            $SUDO systemctl reset-failed apport-autoreport.service 2>/dev/null
         fi
+    else
+        info "apport not present — nothing to disable"
     fi
 
     local s
@@ -610,9 +636,12 @@ SystemMaxUse=500M'
             info "no prebuilt kernel in ~/linux-build — nothing to install"
         else
             kupver=$(basename "$kdeb"); kupver=${kupver#linux-image-}; kupver=${kupver%%_*}
-            kupstream=${kupver%-kz}   # kernelz --ver wants the upstream version
-            if dpkg-query -W -f='${Status}' "linux-image-$kupver" 2>/dev/null | grep -q 'install ok installed'; then
+            kupstream=${kupver%%-kz*}   # strip -kz / -kz-generic → upstream X.Y.Z
+            # 'ok installed' (not 'install ok installed'): kernelz puts its
+            # kernels on apt HOLD, so ${Status} reads 'hold ok installed'.
+            if dpkg-query -W -f='${Status}' "linux-image-$kupver" 2>/dev/null | grep -qE 'ok installed$'; then
                 info "kernel $kupver already installed — nothing to do"
+                k_installed="$kupver"   # revert's 'kernel stays installed' note stays true
             elif [[ ! -x "$SCRIPT_DIR/kernelz" ]]; then
                 warnf "Apply" "kernelz not found — kernel $kupver left uninstalled" \
                              "sudo kernelz build --apply --ver $kupstream"
