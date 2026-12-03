@@ -582,6 +582,7 @@ SYMPTOM_INDEX=(
   "Turn this computer into a server|serverz|server headless no desktop dedicated convert to server"
   "Bring the desktop / GUI login back|serverz|desktop gui login revert undo headless back to graphical"
   "How hot is everything / find every temperature|temperaturez sensorz cpuz|temperature heat thermal ambient air pressure weather temp hot cool"
+  "Update my helpz tools / is this box behind|syncz setupz pullz|update sync pull behind version fleet other machines up to date"
   "Suspicious login activity|loginz abusez|login brute-force suspicious intrusion breach"
   "Leaked credentials or passwords|secretz|password credential secret leaked token api-key"
   "What hardware do I have|specz|hardware specs motherboard bios"

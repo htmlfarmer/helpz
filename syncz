@@ -1,0 +1,453 @@
+#!/usr/bin/env bash
+
+# shellcheck source=.helpz_log.sh
+. "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/.helpz_log.sh"
+# ============================================================================
+# syncz - Fleet sync: update this helpz box, see who's current everywhere
+# ----------------------------------------------------------------------------
+# One clone per machine, GitHub in the middle. syncz answers two questions:
+#
+#   "is THIS box current?"    fetches (never prompts: ssh BatchMode, 5s
+#                             connect), compares HEAD to the upstream
+#                             branch, lists dirty files, shows when the
+#                             daily auto-updater last checked
+#   "are the OTHERS current?" SSHes to every host in ~/.helpz-sync/peers
+#                             and reads each clone's LOCAL git state — no
+#                             network or passphrase needed on the peer,
+#                             and a dead peer can never hang the run
+#
+# Updating is `syncz --update`: fast-forward only, refuses a dirty tree or
+# unpushed local commits (pullz --rebase / pushz handle those), then relinks
+# any NEW tools into ~/.local/bin — a pulled tool you cannot invoke by name
+# is the classic "I updated but nothing changed" trap.
+#
+# The suite ALSO updates itself: every *z tool checks upstream at most once
+# a day and fast-forwards a clean clone (suite_update_check in
+# lib/common.sh). syncz makes that visible and adds the fleet view.
+#
+# Usage:
+#   ./syncz                    Status: this clone + every configured peer
+#   ./syncz --update           Fast-forward this box + relink new tools
+#   ./syncz --peer HOST        Track one extra host (repeatable)
+#   ./syncz --json             Machine-readable status
+#   ./syncz --no-color         Plain output
+#
+# Peers: one hostname per line in ~/.helpz-sync/peers (# comments ok).
+# First contact trusts the host key automatically; if a peer is unreachable:
+#   ssh-copy-id <host>
+# Keep your GitHub key in the agent (ssh-add ~/.ssh/id_ed25519) so fetches
+# work without a passphrase — the key on these boxes is passphrase-protected.
+#
+# Requires: git, ssh (peers only)
+# Exit: 0 current · 1 needs action (behind/unpushed/dirty) · 2 error
+# ============================================================================
+
+set -o pipefail
+ARGS=("$@")
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
+# ---------- Args ----------
+COMMAND="status"
+case "${1:-}" in
+    status|check) shift ;;
+    --update|update) COMMAND="update"; shift ;;
+    -h|--help) COMMAND="help"; shift ;;
+    ""|-*) ;;
+    *) printf 'syncz: unknown command "%s" (try --help)\n' "$1" >&2; exit 64 ;;
+esac
+
+PEER_FILE="${SYNCZ_PEERS:-$HOME/.helpz-sync/peers}"
+declare -a PEERS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --json)
+            JSON_OUT=1
+            exec 4>&1 1>&2
+            _JSON_FD4=1
+            ;;
+        --peer)    shift; [[ -n "${1:-}" ]] && PEERS+=("$1") ;;
+        --peer=*)  PEERS+=("${1#--peer=}") ;;
+        --no-color) NO_COLOR=1; init_colors ;;
+        # page-mode flags are suite-wide; this tool is registered as an
+        # action tool (it changes the tree when updating) — accept, no-op.
+        --page|--brief|-a|--all|-v|--verbose) ;;
+        -h|--help) COMMAND="help" ;;
+        *) printf 'syncz: unknown option %s (try --help)\n' "$1" >&2; exit 64 ;;
+    esac
+    shift
+done
+
+[[ "$COMMAND" != "help" ]] && add_json_field mode "$COMMAND"
+
+show_help() {
+    cat <<'EOF'
+syncz — update this helpz box, see who's current everywhere
+
+  ./syncz                    Status: this clone + every configured peer
+  ./syncz --update           Fast-forward this box + relink new tools
+  ./syncz --peer HOST        Track one extra host (repeatable)
+  ./syncz --json             Machine-readable status
+  ./syncz --no-color         Plain output
+
+HOW UPDATES REACH YOUR MACHINES
+  1. push from the writing machine:   git push   (key passphrase once)
+  2. every *z tool auto-updates the box it runs on: at most once a day,
+     fast-forward only, never on a dirty tree (suite_update_check)
+  3. or pull on demand:               syncz --update
+  4. track the fleet:                 syncz
+
+  The GitHub key on these boxes is passphrase-protected — run
+  ssh-add ~/.ssh/id_ed25519 once per login and fetches (auto-update,
+  syncz, push) stop asking. AddKeysToAgent is already on in ~/.ssh/config.
+
+PEERS
+  One hostname per line in ~/.helpz-sync/peers. syncz reads each peer's
+  local git state over ssh (BatchMode, 5s timeout — never hangs) and says
+  up-to-date / N behind / unpushed / unreachable. First contact trusts the
+  host key automatically; for key-based login run: ssh-copy-id <host>
+
+  syncz --update refuses to touch a dirty tree or unpushed commits:
+  use pushz to publish, pullz --rebase to integrate.
+
+Exit: 0 current · 1 needs action · 2 error
+EOF
+}
+
+# Guarded git: no credential prompts, no ssh passphrase prompts, hard
+# timeout. A status command that hangs on a key prompt is a failed command.
+GIT_SSH_Q='ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new'
+guarded_git() {   # guarded_git <timeout> <git args...> — runs in the suite repo
+    local t="$1"; shift
+    GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true GIT_SSH_COMMAND="$GIT_SSH_Q" \
+        timeout "$t" git -C "$SCRIPT_DIR" "$@" 2>/dev/null
+}
+
+# The auto-updater's stamp file — same file suite_update_check writes, so
+# status shows when the daily check actually last ran.
+STAMP_FILE="$SCRIPT_DIR/.git/helpz-update-check"
+
+age_string() {   # age_string <epoch> -> "5h ago" / "3d ago" / "never"
+    local then="${1:-0}" now h
+    [[ "$then" =~ ^[0-9]+$ ]] && (( then > 0 )) || { printf 'never'; return 0; }
+    now=$(date +%s); h=$(( (now - then) / 3600 ))
+    if (( h < 1 )); then printf 'this hour'
+    elif (( h < 24 )); then printf '%dh ago' "$h"
+    else printf '%dd ago' "$(( h / 24 ))"
+    fi
+}
+
+# ---------- status ----------
+do_status() {
+    local branch sha date dirty=0 fetched=0
+    if [[ ! -d "$SCRIPT_DIR/.git" ]]; then
+        critf "Sync" "not a git clone: $SCRIPT_DIR" "reinstall the suite: clonez github.com/htmlfarmer/helpz"
+        emit_verdict
+    fi
+    branch=$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
+    sha=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo "?")
+    date=$(git -C "$SCRIPT_DIR" log -1 --format=%cs 2>/dev/null || echo "?")
+
+    section "THIS CLONE"
+    kpi "path"   "$SCRIPT_DIR"
+    kpi "branch" "$branch"
+    kpi "head"   "$sha  ($date)"
+
+    local -a dirty_files=()
+    mapfile -t dirty_files < <(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)
+    dirty=${#dirty_files[@]}
+    if (( dirty > 0 )); then
+        local i=0
+        for f in "${dirty_files[@]}"; do
+            (( i++ > 5 )) && { info "  … and $((dirty - 5)) more"; break; }
+            info "  ${f:0:78}"
+        done
+        warnf "Sync" "$dirty uncommitted change(s) — daily auto-update skips a dirty tree" \
+              "commit them, or use pullz --autostash to pull anyway"
+    else
+        ok "working tree clean"
+    fi
+
+    local last_check=0
+    [[ -r "$STAMP_FILE" ]] && last_check=$(cat "$STAMP_FILE" 2>/dev/null || echo 0)
+    kpi "auto-check" "$(age_string "$last_check")"
+
+    if guarded_git 25 fetch --quiet --no-tags origin >/dev/null; then
+        fetched=1
+        ok "fetched origin"
+    else
+        info "fetch failed (offline, or github key not in agent: ssh-add) — comparing against last fetch"
+    fi
+
+    local origin_ref="origin/$branch" origin_sha behind ahead
+    origin_sha=$(git -C "$SCRIPT_DIR" rev-parse --short "$origin_ref" 2>/dev/null)
+    if [[ -z "$origin_sha" ]]; then
+        warnf "Sync" "never fetched — no $origin_ref to compare against" \
+              "syncz --update once network + ssh-add are available"
+        add_json_field fetched false
+        add_json_field origin_sha ""
+        add_json_field behind -1 1
+        add_json_field ahead -1 1
+        add_json_field dirty "$dirty" 1
+        add_json_field local_sha "$sha"
+        emit_or_json
+    fi
+
+    behind=$(git -C "$SCRIPT_DIR" rev-list --count "HEAD..$origin_ref" 2>/dev/null || echo 0)
+    ahead=$(git -C "$SCRIPT_DIR" rev-list --count "$origin_ref..HEAD" 2>/dev/null || echo 0)
+
+    section "VS ORIGIN ($origin_ref)"
+    kpi "origin" "$origin_sha"
+    if (( behind == 0 && ahead == 0 )); then
+        ok "up to date with origin ($origin_sha)"
+    else
+        if (( behind > 0 )); then
+            warnf "Sync" "$behind commit(s) from $origin_ref are waiting on this box" \
+                  "syncz --update"
+            local n=0
+            while IFS= read -r line; do
+                (( n++ > 7 )) && { info "  … $((behind - 8)) more"; break; }
+                info "  + $line"
+            done < <(git -C "$SCRIPT_DIR" log --oneline "HEAD..$origin_ref" 2>/dev/null)
+        fi
+        if (( ahead > 0 )); then
+            warnf "Sync" "$ahead local commit(s) are NOT pushed to origin" \
+                  "pushz (guarded push) from this box — other machines cannot see them until you do"
+        fi
+    fi
+
+    add_json_field fetched "$([[ $fetched -eq 1 ]] && echo true || echo false)" 1
+    add_json_field origin_sha "${origin_sha:-}"
+    add_json_field behind "${behind:-0}" 1
+    add_json_field ahead "${ahead:-0}" 1
+    add_json_field dirty "$dirty" 1
+    add_json_field local_sha "$sha"
+    add_json_field last_auto_check "$last_check" 1
+
+    do_peers "$origin_sha"
+    emit_or_json
+}
+
+# ---------- peers ----------
+do_peers() {   # do_peers <origin_sha> — the fleet view over ssh
+    local origin_sha="${1:-}"
+    section "FLEET"
+    local -a hosts=() seen=()
+    if [[ -r "$PEER_FILE" ]]; then
+        while IFS= read -r line; do
+            line="${line%%#*}"; line="${line// /}"
+            [[ -n "$line" ]] && hosts+=("$line")
+        done < "$PEER_FILE"
+    fi
+    local p
+    for p in "${PEERS[@]:-}"; do [[ -n "$p" ]] && hosts+=("$p"); done
+    # dedupe
+    local -a uniq=()
+    for p in "${hosts[@]:-}"; do
+        [[ -z "$p" ]] && continue
+        [[ " ${seen[*]:-} " == *" $p "* ]] && continue
+        seen+=("$p"); uniq+=("$p")
+    done
+    if (( ${#uniq[@]} == 0 )); then
+        info "no peers configured — one hostname per line:"
+        info "  echo khoji >> $PEER_FILE"
+        info "(syncz then sshes there and reads its clone's git state)"
+        add_json_field peers "[]" 1
+        return 0
+    fi
+
+    local me pjson="" host out
+    me=$(hostname -s 2>/dev/null || echo "")
+    local rcmd='cd ~/helpz 2>/dev/null || { echo NOREPO; exit 0; }
+git rev-parse --short HEAD 2>/dev/null || echo "?"
+git log -1 --format=%cs 2>/dev/null || echo "?"
+git rev-list --count HEAD..@{upstream} 2>/dev/null || echo "?"
+git rev-list --count @{upstream}..HEAD 2>/dev/null || echo "?"
+git status --porcelain 2>/dev/null | wc -l
+stat -c %Y .git/helpz-update-check 2>/dev/null || echo 0'
+
+    for host in "${uniq[@]}"; do
+        if [[ -n "$me" && "$host" == "$me" ]]; then
+            info "$host — this machine (see above)"
+            continue
+        fi
+        out=$(timeout 10 ssh -o BatchMode=yes -o ConnectTimeout=5 \
+                -o StrictHostKeyChecking=accept-new \
+                "$host" "$rcmd" 2>/dev/null) || out=""
+        if [[ -z "$out" ]]; then
+            warnf "Sync" "$host unreachable (no ssh trust, wrong name, or machine off)" \
+                  "ssh-copy-id $host — then syncz sees it"
+            pjson+="${pjson:+,}{\"host\":\"$host\",\"reachable\":false}"
+            continue
+        fi
+        local -a L=()
+        mapfile -t L <<<"$out"
+        if [[ "${L[0]:-}" == "NOREPO" ]]; then
+            warnf "Sync" "$host has no ~/helpz clone" "clonez github.com/htmlfarmer/helpz on that machine"
+            pjson+="${pjson:+,}{\"host\":\"$host\",\"reachable\":true,\"repo\":false}"
+            continue
+        fi
+        if (( ${#L[@]} < 6 )); then
+            warnf "Sync" "$host returned an unexpected answer" "ssh $host and run git -C ~/helpz status"
+            pjson+="${pjson:+,}{\"host\":\"$host\",\"reachable\":false}"
+            continue
+        fi
+        local psha="${L[0]:-?}" pdate="${L[1]:-?}"
+        local pbehind="${L[2]:-0}" pahead="${L[3]:-0}" pdirty="${L[4]:0}" pchecked="${L[5]:0}"
+        pbehind=${pbehind//[^0-9]/}; pahead=${pahead//[^0-9]/}
+        pdirty=${pdirty//[^0-9]/};   pchecked=${pchecked//[^0-9]/}
+        pbehind=${pbehind:-0}; pahead=${pahead:-0}; pdirty=${pdirty:-0}
+        local page; page=$(age_string "${pchecked:-0}")
+        pjson+="${pjson:+,}{\"host\":\"$host\",\"reachable\":true,\"sha\":\"$psha\",\"behind\":$pbehind,\"ahead\":$pahead,\"dirty\":$pdirty,\"last_check\":\"$page\"}"
+
+        if [[ -n "$origin_sha" && "$psha" == "$origin_sha" ]]; then
+            ok "$host current ($psha, checked $page)"
+        elif (( pbehind > 0 )); then
+            warnf "Sync" "$host is $pbehind behind (as of its last check: $page)" \
+                  "syncz --update on $host"
+        elif (( pahead > 0 )); then
+            warnf "Sync" "$host has $pahead unpushed commit(s) — invisible to the fleet" \
+                  "pushz on $host"
+        elif (( pdirty > 0 )); then
+            info "$host current ($psha) but has $pdirty uncommitted change(s)"
+        else
+            ok "$host current ($psha, checked $page)"
+        fi
+        if (( pdirty > 0 && pbehind == 0 && pahead == 0 )); then
+            warnf "Sync" "$host has $pdirty uncommitted change(s)" \
+                  "commit them there — a dirty tree blocks its auto-update"
+        fi
+    done
+    add_json_field peers "[$pjson]" 1
+}
+
+# One exit path: human mode delegates to emit_verdict (exit from the
+# crit/warn counters); JSON mode emits exactly one object with the REAL
+# exit code — emit_verdict only computes exit_code in its human branch.
+emit_or_json() {
+    if [[ "${JSON_OUT:-0}" -eq 1 ]]; then
+        local rc=0 j=""
+        (( ${#CRITICAL_ISSUES[@]} > 0 )) && rc=2
+        (( rc == 0 && ${#WARN_ENTRIES[@]} > 0 )) && rc=1
+        (( ${#JSON_FIELDS[@]} > 0 )) && j=$(printf '%s,' "${JSON_FIELDS[@]}" | sed 's/,$//')
+        printf '{"tool":"syncz","ts":"%s","host":"%s","warnings":%d,"critical":%d,%s}\n' \
+            "$TIMESTAMP" "$HOSTNAME_SHORT" "$WARNINGS" "$CRITICAL" "$j" >&4
+        exit "$rc"
+    fi
+    emit_verdict
+}
+
+# ---------- update ----------
+do_update() {
+    section "UPDATE"
+    if [[ ! -d "$SCRIPT_DIR/.git" ]]; then
+        critf "Sync" "not a git clone: $SCRIPT_DIR" "reinstall: clonez github.com/htmlfarmer/helpz"
+        emit_verdict
+    fi
+    local branch sha
+    branch=$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
+    sha=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo "?")
+
+    local -a dirty_files=()
+    mapfile -t dirty_files < <(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)
+    if (( ${#dirty_files[@]} > 0 )); then
+        warnf "Sync" "${#dirty_files[@]} uncommitted change(s) — refusing to pull over them" \
+              "commit them, or: pullz --autostash"
+        emit_verdict
+    fi
+
+    if ! guarded_git 30 fetch --quiet --no-tags origin >/dev/null; then
+        critf "Sync" "cannot fetch origin (offline, or github key needs: ssh-add ~/.ssh/id_ed25519)" \
+              "fix the network/key, then re-run: syncz --update"
+        emit_verdict
+    fi
+    ok "fetched origin"
+
+    local origin_ref="origin/$branch" behind ahead
+    behind=$(git -C "$SCRIPT_DIR" rev-list --count "HEAD..$origin_ref" 2>/dev/null || echo 0)
+    ahead=$(git -C "$SCRIPT_DIR" rev-list --count "$origin_ref..HEAD" 2>/dev/null || echo 0)
+
+    if (( ahead > 0 && behind > 0 )); then
+        warnf "Sync" "diverged: $ahead local commit(s) AND $behind incoming — fast-forward impossible" \
+              "pushz to publish yours, or pullz --rebase to put them on top"
+        emit_verdict
+    fi
+    if (( ahead > 0 )); then
+        warnf "Sync" "$ahead local commit(s) not pushed — nothing to pull, but the fleet cannot see your work" \
+              "pushz from this box"
+        emit_verdict
+    fi
+    if (( behind == 0 )); then
+        ok "already up to date ($sha)"
+        printf '%s' "$(date +%s)" > "$STAMP_FILE" 2>/dev/null
+        add_json_field updated false
+        add_json_field pulled 0 1
+        add_json_field new_tools "[]" 1
+        add_json_field local_sha "$sha"
+        emit_or_json
+    fi
+
+    # Collect the names of tools this pull ADDS — they need symlinks before
+    # anyone can run them by name (the bootstrap only links tools you
+    # already invoked, which is exactly the tool that does not exist yet).
+    local old new
+    old=$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null)
+    local -a added=()
+    mapfile -t added < <(git -C "$SCRIPT_DIR" diff --name-only --diff-filter=A "HEAD..$origin_ref" -- '*z' 2>/dev/null)
+
+    if git -C "$SCRIPT_DIR" merge --ff-only --quiet "$origin_ref" >/dev/null 2>&1; then
+        new=$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null)
+        local pulled
+        pulled=$(git -C "$SCRIPT_DIR" rev-list --count "$old..HEAD" 2>/dev/null || echo 0)
+        ok "pulled $pulled commit(s): $sha -> $new"
+        local n=0
+        while IFS= read -r line; do
+            (( n++ > 9 )) && { info "  … more in: git log $sha..$new"; break; }
+            info "  + $line"
+        done < <(git -C "$SCRIPT_DIR" log --oneline "$old..HEAD" 2>/dev/null)
+
+        # relink new tools
+        local -a fresh=()
+        local t
+        for t in "${added[@]:-}"; do
+            [[ -z "$t" ]] && continue
+            [[ -x "$SCRIPT_DIR/$t" ]] && fresh+=("$t")
+        done
+        if (( ${#fresh[@]} > 0 )); then
+            if suite_link_all "$SCRIPT_DIR" "$HOME/.local/bin"; then
+                ok "linked new tool(s) into ~/.local/bin: ${fresh[*]}"
+            fi
+            if sudo -n true 2>/dev/null; then
+                suite_link_all "$SCRIPT_DIR" "/usr/local/bin" "sudo" \
+                    && ok "linked for sudo: 'sudo <tool>' works"
+            else
+                info "for 'sudo <tool>' later: sudo setupz --system"
+            fi
+        else
+            info "no new tools — nothing to relink"
+        fi
+
+        printf '%s' "$(date +%s)" > "$STAMP_FILE" 2>/dev/null
+        info "auto-update timer reset (next daily check in 24h)"
+        add_json_field updated true
+        add_json_field pulled "${pulled:-0}" 1
+        local jt=""
+        for t in "${fresh[@]:-}"; do [[ -n "$t" ]] && jt+="${jt:+,}\"$t\""; done
+        add_json_field new_tools "[$jt]" 1
+        add_json_field local_sha "${new:-}"
+    else
+        warnf "Sync" "fast-forward merge failed" "pullz --rebase, or inspect: git -C $SCRIPT_DIR log --oneline $sha..$origin_ref"
+        add_json_field updated false
+        add_json_field pulled 0 1
+        add_json_field new_tools "[]" 1
+        add_json_field local_sha "$sha"
+    fi
+    emit_or_json
+}
+
+case "$COMMAND" in
+    status) do_status ;;
+    update) do_update ;;
+    help)   show_help; exit 0 ;;
+esac
