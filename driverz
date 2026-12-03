@@ -50,7 +50,6 @@ while [[ $# -gt 0 ]]; do
         --since=*) SINCE="${1#--since=}" ;;
         --json)
                 JSON_OUT=1
-                shift
                 # JSON mode: the human report goes to stderr, stdout carries only
                 # the JSON object. fd 4 is opened HERE — before any output — and is
                 # this tool's own real stdout. It is never inherited from a parent
@@ -115,6 +114,11 @@ WARNING → INVESTIGATION COMMANDS
 
 HELPEOF
             exit 0 ;;
+        # Page-mode flags. driverz parses its arguments BEFORE it sources
+        # lib/page.sh, so the normaliser never gets to see them — record the
+        # intent here instead, in the variables pg_init reads.
+        --page|--brief) PG_FORCE=1; shift ;;
+        -a|--all|-v|--verbose) PG_ARGS_STRIPPED=1; shift ;;
         -*) printf 'driverz: unknown option "%s" (try --help)\n' "$1" >&2; exit 64 ;;
         *) QUERY="$QUERY $1" ;;
     esac
@@ -488,6 +492,16 @@ section_pci() {
         fi
     done <<< "$PCI_TSV"
     info "bound: $n_ok · module-idle: $n_unbound · missing: $n_missing"
+
+    # ONE-PAGE KPIs (lib/page.sh) - the binding scorecard the line above
+    # states in prose. pg_kpi is a no-op unless this run is paged.
+    pg_kpi "🔌" "bound" "${n_ok:-0} devices" -1
+    pg_kpi "💤" "idle" "${n_unbound:-0} unbound" -1
+    if (( ${n_ok:-0} + ${n_missing:-0} > 0 )); then
+      _dtot=$(( ${n_ok:-0} + ${n_missing:-0} ))
+      _dmiss=$(awk -v m="${n_missing:-0}" -v t="$_dtot" 'BEGIN{ printf "%.0f", (m*100)/t }')
+      pg_kpi "❌" "missing" "${n_missing:-0} driver(s)" "$_dmiss"
+    fi
     add_json_field pci_bound "$n_ok" 1
     add_json_field pci_unbound "$n_unbound" 1
     add_json_field pci_missing "$n_missing" 1

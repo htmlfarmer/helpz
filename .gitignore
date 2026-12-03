@@ -9,3 +9,16 @@ __pycache__/
 *.pcap
 *.pftrace
 *.tmp
+
+# installer images and disk images — never commit these
+*.iso
+*.dmg
+*.img
+*.raw
+*.wim
+*.esd
+*.qcow2
+
+# personal local artifacts — never part of the published toolbox
+/hivv-report-*.md
+/opencode.jsonc

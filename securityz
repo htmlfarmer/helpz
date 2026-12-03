@@ -55,7 +55,6 @@ while [[ $i -lt $# ]]; do
         -h|--help)              SHOW_HELP=1 ;;
         --json)
                 JSON_OUT=1
-                shift
                 # JSON mode: the human report goes to stderr, stdout carries only
                 # the JSON object. fd 4 is opened HERE — before any output — and is
                 # this tool's own real stdout. It is never inherited from a parent
@@ -346,7 +345,10 @@ log_file=""
 # that actually have hundreds.
 if [[ -z "$log_file" ]] && command -v journalctl >/dev/null 2>&1; then
     journal_log=$(mktemp)
-    trap 'rm -f "$journal_log"' EXIT
+    # Keep securityz's cleanup, but do NOT clobber lib/page.sh's EXIT trap:
+    # the one-page view is drawn from that trap when this run is paged
+    # (pg_finish is a no-op otherwise, exit status preserved) — same as filez.
+    trap 'rc=$?; rm -f "$journal_log"; if declare -F pg_finish >/dev/null 2>&1; then pg_finish "$rc"; fi' EXIT
     journalctl -u ssh --since "30 days ago" --no-pager 2>/dev/null > "$journal_log"
     if [[ -s "$journal_log" ]]; then
         log_file="$journal_log"
@@ -463,6 +465,20 @@ if command -v find >/dev/null 2>&1; then
             "Audit: 'find / -perm -4000 -type f'. Remove SUID if not needed: 'sudo chmod u-s <binary>'"
         penalize 5
     fi
+
+    # ONE-PAGE KPIs (lib/page.sh) — posture numbers from sections 1-7.
+    # Placed at the last point every run reaches (the SUID scan below can
+    # end the script early under set -e — pre-existing). pg_kpi is a no-op
+    # unless this run is paged: --json/--top and pipes are untouched.
+    pg_kpi "🛡️" "score" "${SCORE}/100" "$(( 100 - SCORE ))"
+    pg_kpi "🚪" "open ports" "${total_public} public" -1
+    if [[ "${failed_count:-0}" =~ ^[0-9]+$ ]]; then
+        pg_kpi "⚙️" "failed units" "${failed_count} services" -1
+    fi
+    if [[ "${sysctl_issues:-0}" =~ ^[0-9]+$ ]]; then
+        pg_kpi "🔒" "sysctl off" "${sysctl_issues} flags" -1
+    fi
+    pg_kpi "🔑" "suid bins" "${suid_count:-0} found" -1
 
     # CRITICAL: also scan user-writable directories where an attacker's
     # SUID shell would almost certainly be dropped. /tmp, /var/tmp, /home,

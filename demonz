@@ -148,7 +148,6 @@ while [[ $i -lt $# ]]; do
         -h|--help)              show_help ;;
         --json)
                 JSON_OUT=1
-                shift
                 # JSON mode: the human report goes to stderr, stdout carries only
                 # the JSON object. fd 4 is opened HERE — before any output — and is
                 # this tool's own real stdout. It is never inherited from a parent
@@ -398,6 +397,16 @@ printf "  ${C_DIM}%-22s${C_RESET} %-40s ${C_BOLD}%4d${C_RESET} ${C_DIM}(100%%)${
 
 # Compact text fallback for log scrapers
 info "Total=$TOTAL  Conjured=$ENABLED  Manifest=$RUNNING  Dormant=$DISABLED  Vendor=$STATIC  Sealed=$MASKED  Fallen=$FAILED"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the census numbers above, in one glance.
+# pg_kpi is a no-op unless this run is paged; --json stays untouched.
+# --------------------------------------------------------------------------
+pg_kpi "😈" "total sigils" "$TOTAL" -1
+pg_kpi "🏃" "running" "$RUNNING" -1
+pg_kpi "💤" "dormant" "$DISABLED" -1
+pg_kpi "⚰️" "fallen" "$FAILED" -1
+pg_kpi "🔒" "sealed" "$MASKED" -1
 
 # ─── Fallen Daemons ───────────────────────────────────────────────────────
 section "FALLEN DAEMONS — DEMONS THAT FAILED TO CONJURE"

@@ -138,6 +138,22 @@ fi
 
 # ═════════════════════════ 2. render ═════════════════════════
 section "SYSTEM VITALS   (${SAMPLE_SECS}s sample)"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the vitals line below, in grid form.
+# pg_kpi is a no-op unless this run is paged: --json/--all stay untouched.
+# --------------------------------------------------------------------------
+pg_kpi "🖥" "cpu" "${BUSY}% busy" "${BUSY}"
+pg_kpi "🧠" "mem" "$(kb "$MEM_USED") / $(kb "$MEM_T")" "${MEM_PCT}"
+if [[ "${SW_T:-0}" =~ ^[0-9]+$ ]] && (( SW_T > 0 )); then
+  SWU=$(( SW_T - SW_F ))
+  pg_kpi "💾" "swap" "$(kb "$SWU") / $(kb "$SW_T")" "$(( SWU * 100 / SW_T ))"
+fi
+if [[ -n "${LOAD1:-}" && "${NPROC:-0}" =~ ^[0-9]+$ ]] && (( NPROC > 0 )); then
+  # load is a decimal ("4.26") — hand the raw ratio to pg_kpi
+  pg_kpi "📈" "load" "${LOAD1} / ${NPROC}" "$(awk -v l="$LOAD1" -v c="$NPROC" 'BEGIN{ printf "%.1f", (l * 100) / c }')"
+fi
+
 hr
 emit "  ${C_BOLD}CPU${C_RESET}   ${C_DIM}%s cores${C_RESET}  " "$NPROC"; pctbar "${BUSY%.*}"
 (( ${CPU_IOW%.*} > 5 )) && printf "      ${C_RED}▲ %s%% of that is I/O-WAIT — processes are blocked on disk/net, not computing${C_RESET}\n" "$CPU_IOW"

@@ -47,7 +47,6 @@ while [[ $i -lt $# ]]; do
     --no-color)   NO_COLOR=1 ;;
         --json)
             JSON_OUT=1
-            shift
             # JSON mode: the human report goes to stderr, stdout carries only
             # the JSON object. fd 4 is opened HERE — before any output — and is
             # this tool's own real stdout. It is never inherited from a parent
@@ -101,6 +100,7 @@ HELPEOF
       exit 0 ;;
     --ai)         AI_VERDICT=1 ;;
     --no-ai)      AI_VERDICT=0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -674,6 +674,23 @@ fi
 # SECTION 8: PCI Headline box
 # ============================================================================
 section "PCI HEADLINE"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the numbers the headline box above already
+# chose as important, in a form that fits one screen. No-op when not paged.
+# --------------------------------------------------------------------------
+pg_kpi "🖥" "devices" "${TOTAL_DEVICES:-0} total" -1
+if [[ -n "${CLASS_COUNTS:-}" ]]; then
+  pg_kpi "🧩" "classes" "$(printf '%s\n' "$CLASS_COUNTS" | wc -l) distinct" -1
+fi
+if (( ${FASTEST_GEN:-0} > 0 )); then
+  pg_kpi "⚡" "link" "PCIe Gen${FASTEST_GEN}" -1
+fi
+if (( ${TOTAL_DEVICES:-0} > 0 )); then
+  # share of devices running below max link speed — higher is worse
+  pg_kpi "🔻" "downgraded" "${DOWNGRADED:-0} slow" "$(( ${DOWNGRADED:-0} * 100 / TOTAL_DEVICES ))"
+fi
+pg_kpi "🔒" "iommu" "${IOMMU_GROUPS:-0} groups" -1
 
 # Find widest line
 H1="Devices:        $TOTAL_DEVICES total"

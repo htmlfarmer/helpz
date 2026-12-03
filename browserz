@@ -53,7 +53,6 @@ while [[ $i -lt $# ]]; do
         -h|--help)              SHOW_HELP=1 ;;
         --json)
                 JSON_OUT=1
-                shift
                 # JSON mode: the human report goes to stderr, stdout carries only
                 # the JSON object. fd 4 is opened HERE — before any output — and is
                 # this tool's own real stdout. It is never inherited from a parent
@@ -414,6 +413,21 @@ if has_cmd ps && has_cmd pgrep; then
 fi
 
 # ───────────────────────────────────────────────────────────────────────────
+# ONE-PAGE KPIs (lib/page.sh) — installed browsers, how many are running and
+# what they eat on disk: the numbers sections 2-4 just reported. pg_kpi is a
+# no-op unless this run is paged, so --all/--json are untouched.
+# ───────────────────────────────────────────────────────────────────────────
+if [[ -n "${BROWSERS:-}" ]]; then
+    pg_kpi "🌐" "browsers" "${#BROWSERS[@]} installed" -1
+fi
+if [[ -n "${total_proc:-}" ]]; then
+    pg_kpi "🖥️" "procs" "${total_proc} running" "${total_proc}"
+fi
+if [[ -n "${total_kb:-}" ]]; then
+    pg_kpi "💾" "storage" "$(awk -v k="$total_kb" 'BEGIN { if (k > 1048576) printf "%.1fG", k/1048576; else if (k > 1024) printf "%.0fM", k/1024; else printf "%dK", k }')" -1
+fi
+
+# ───────────────────────────────────────────────────────────────────────────
 # SECTION 5: DoH / DNS OVER HTTPS
 # ───────────────────────────────────────────────────────────────────────────
 section "5. DoH / DNS OVER HTTPS — ARE QUERIES ENCRYPTED?"
@@ -429,7 +443,9 @@ if has_cmd resolvectl; then
 fi
 
 # Per-browser prefs
-declare -A DOH_STATE
+# NOTE: `declare -A X` with no initializer is UNBOUND under `set -u` the first
+# time the count is read (bash 5.3) — it must start as =() instead.
+declare -A DOH_STATE=()
 for d in "${HOME}/.mozilla" "${HOME}/.librewolf" "${HOME}/.waterfox" \
          "${HOME}/.config/google-chrome" "${HOME}/.config/BraveSoftware" \
          "${HOME}/.config/vivaldi" "${HOME}/.config/microsoft-edge" \

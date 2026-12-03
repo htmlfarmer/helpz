@@ -64,9 +64,12 @@ declare -A _WARN_DEDUP=()
 init_colors() {
     if [[ -t 1 ]] && [[ "${NO_COLOR:-0}" -eq 0 ]] && [[ "${JSON_OUT:-0}" -eq 0 ]]; then
         C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
-        C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
-        C_BLUE=$'\033[34m'; C_MAGENTA=$'\033[35m'; C_CYAN=$'\033[36m'
-        C_WHITE=$'\033[37m'
+        # BRIGHT variants: the same hues, one step up. Every terminal that
+        # can show colour at all shows these, so the full report gets the
+        # vivid treatment without needing 256-colour support.
+        C_RED=$'\033[91m'; C_GREEN=$'\033[92m'; C_YELLOW=$'\033[93m'
+        C_BLUE=$'\033[94m'; C_MAGENTA=$'\033[95m'; C_CYAN=$'\033[96m'
+        C_WHITE=$'\033[97m'
     else
         C_RESET=""; C_BOLD=""; C_DIM=""
         C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""
@@ -248,6 +251,12 @@ init_colors
 # shellcheck source=lib/chart.sh
 [[ -r "$SCRIPT_DIR/lib/chart.sh" ]] && source "$SCRIPT_DIR/lib/chart.sh"
 
+# shellcheck source=lib/page.sh
+# ONE-PAGE MODE — defines pg_* only; pg_init runs at the bottom of this
+# file, AFTER the self-bootstrap, so a first-run prompt still reaches the
+# tty instead of disappearing into the report file.
+[[ -r "$SCRIPT_DIR/lib/page.sh" ]] && source "$SCRIPT_DIR/lib/page.sh"
+
 # ---------- live heartbeat for slow commands ----------
 # with_spin "label" cmd args...   → runs cmd (stdout stays capturable),
 # paints a braille spinner + elapsed seconds on /dev/tty while it runs.
@@ -274,12 +283,14 @@ with_spin() {
 
 # ---------- Output Helpers (JSON-aware) ----------
 emit() {
+    declare -F pg_ensure_capture >/dev/null 2>&1 && pg_ensure_capture
     [[ "${JSON_OUT:-0}" -eq 1 ]] && return 0
     # shellcheck disable=SC2059
     printf "$@"
 }
 
 section() {
+    declare -F pg_ensure_capture >/dev/null 2>&1 && pg_ensure_capture
     [[ "${JSON_OUT:-0}" -eq 1 ]] && return 0
     printf "\n  ${C_BOLD}${C_CYAN}━${C_RESET}${C_BOLD}${C_MAGENTA}━━ %s ━━${C_RESET}${C_BOLD}${C_CYAN}━${C_RESET}\n" "$1"
 }
@@ -386,6 +397,11 @@ FINDING_CATEGORY_HINTS=(
   'device_issue:\busb\b|\bpci\b|firmware'
   'gpu_issue:\bgpu\b|\bvram\b|nvidia|nvtop'
   'kernel_issue:\bkernel\b|\bgrub\b|\binitramfs\b|\bpanic\b|\boops\b'
+  # BEFORE failed_service: its "\bfailed\b" matches the word "failed" in
+  # "failed-login attempts", which filed a mistyped gdm password under the
+  # failed-SERVICES bucket of the findings chart. Only auth phrasings are
+  # claimed here, so a genuinely failed "sshd.service" still lands below.
+  'auth_issue:failed[- ]login|failed password|authentication failure|invalid user|pam_unix'
   'failed_service:\bservice\b|\bunit\b|systemd|\bfailed\b'
   'scheduled_task:\bcron\b|schedule|\btimer\b|anacron'
   'process_issue:process|zombie|\bthread\b|\bhang\b|locked|stuck'
@@ -1119,10 +1135,10 @@ emit_verdict() {
     else
         section "VERDICT"
         if (( CRITICAL > 0 )); then
-            printf "  ${C_RED}${C_BOLD}CRITICAL${C_RESET}: %d critical, %d warnings\n" "$CRITICAL" "$WARNINGS"
+            printf "  ${C_RED}${C_BOLD}CRITICAL${C_RESET}: %d critical, %d warning%s found\n" "$CRITICAL" "$WARNINGS" "$( [[ $WARNINGS -eq 1 ]] && echo "" || echo "s" )"
             exit_code=2
         elif (( WARNINGS > 0 )); then
-            printf "  ${C_YELLOW}${C_BOLD}WARNING${C_RESET}: %d warnings, no critical issues\n" "$WARNINGS"
+            printf "  ${C_YELLOW}${C_BOLD}WARNING${C_RESET}: %d warning%s, no critical issues\n" "$WARNINGS" "$( [[ $WARNINGS -eq 1 ]] && echo "" || echo "s" )"
             exit_code=1
         else
             printf "  ${C_GREEN}${C_BOLD}HEALTHY${C_RESET}: no issues detected\n"
@@ -1155,6 +1171,10 @@ emit_verdict() {
             exec "$0" "${ARGS[@]}"
         done
     fi
+
+    # ONE-PAGE MODE: draw the single screen and open the letter menu instead
+    # of dumping the report. No-op unless this run was paged (lib/page.sh).
+    if declare -F pg_finish >/dev/null 2>&1; then pg_finish "$exit_code" || true; fi
 
     exit "$exit_code"
 }
@@ -1295,3 +1315,7 @@ if [[ "${_SUITE_BOOTSTRAP_SKIP:-0}" -eq 0 && "${JSON_OUT:-0}" -eq 0 ]]; then
     suite_update_check
     suite_bootstrap
 fi
+
+# ONE-PAGE MODE starts here: everything the tool prints from now on is
+# captured and shown as a single screen at exit (lib/page.sh).
+if declare -F pg_init >/dev/null 2>&1; then pg_init "$@" || true; fi

@@ -44,6 +44,15 @@ DURATION_LIB="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/lib
 # shellcheck source=lib/duration.sh
 [[ -r "$DURATION_LIB" ]] && source "$DURATION_LIB"
 
+# ---------- one-page mode ----------
+# printerz deliberately does not source lib/common.sh, so it wires the page
+# machinery itself: sourcing defines pg_* and the argument normalisation,
+# pg_init (called below, before any output) decides whether this run is
+# paged and installs the EXIT trap that draws the page. See lib/page.sh.
+PAGE_LIB="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/lib/page.sh"
+# shellcheck source=lib/page.sh
+[[ -r "$PAGE_LIB" ]] && source "$PAGE_LIB"
+
 # ---------- Configuration ----------
 SINCE="24 hours ago"
 TAIL_LINES=50
@@ -137,6 +146,9 @@ printerz_findings() {
 }
 
 # ---------- Args ----------
+# ONE-PAGE MODE: decide before anything is printed (pg_init redirects the
+# report when this run is paged) and while "$@" still holds the real flags.
+if declare -F pg_init >/dev/null 2>&1; then pg_init "$@" || true; fi
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --since=*)     SINCE="${1#--since=}" ;;
@@ -1406,6 +1418,14 @@ print_summary_header() {
     printf "  %-15s %s\n" "Pending Jobs:" "$pending"
     printf "  %-15s %s\n" "Total Printers:" "$printer_count"
 
+    # ONE-PAGE KPIs (lib/page.sh): keep the summary numbers where the one-page
+    # grid can read them — the locals above die with this function.
+    PZ_CUPS="$cups_active"
+    PZ_PRINTERS="$printer_count"
+    PZ_PENDING="$pending"
+    PZ_DEFAULT="$default_printer"
+    PZ_CONN="$connection_type"
+
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
 }
@@ -1474,6 +1494,14 @@ main() {
     check_common_issues
 
     print_summary_header
+
+    # ONE-PAGE KPIs (lib/page.sh) — the summary box above, in grid form.
+    # pg_kpi is a no-op unless this run is paged, so --json/--manual are safe.
+    pg_kpi "🖨️" "printers" "${PZ_PRINTERS:-?}" -1
+    pg_kpi "📥" "queue" "${PZ_PENDING:-?} pending" -1
+    pg_kpi "⭐" "default" "${PZ_DEFAULT:-none}" -1
+    pg_kpi "🔌" "link" "${PZ_CONN:-?}" -1
+    pg_kpi "🛠️" "cups" "${PZ_CUPS:-?}" -1
 
     section "VERDICT"
     if (( CRITICAL > 0 )); then

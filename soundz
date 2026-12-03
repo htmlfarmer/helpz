@@ -141,7 +141,10 @@ if [[ -e /dev/snd/controlC0 ]]; then
         || warnf "AudioGroup" "user '$(id -un)' not in audio group" "sudo usermod -aG audio $(id -un)  (re-login; needed only for raw ALSA access)"
 fi
 if have fuser && [[ -n "$SUDO" ]]; then
-    pids=$(timeout 5 $SUDO fuser /dev/snd/* 2>/dev/null | tr -s ' \t' '\n' | grep -E '^[0-9]+$' | sort -u | head -8)
+    # -n: never stop the report for a password. Without a tty sudo already
+    # failed here, so plain runs are byte-identical; on a tty the old call
+    # blocked forever on the prompt (timeout cannot kill sudo while it asks).
+    pids=$(timeout 5 $SUDO -n fuser /dev/snd/* 2>/dev/null | tr -s ' \t' '\n' | grep -E '^[0-9]+$' | sort -u | head -8)
     if [[ -n "$pids" ]]; then
         info "processes holding audio:"
         for p in $pids; do
@@ -177,6 +180,25 @@ printf "  ${C_DIM}5)${C_RESET} per-app volume: app muted in the mixer while syst
 printf "  ${C_DIM}6)${C_RESET} server hiccup → ${C_CYAN}systemctl --user restart pipewire pipewire-pulse${C_RESET} (or pulseaudio -k)\n"
 printf "  ${C_DIM}7)${C_RESET} driver/firmware → ${C_CYAN}driverz --video${C_RESET} adjacent: ${C_CYAN}driverz --net${C_RESET} + sudo dmesg | grep snd\n"
 printf "  ${C_DIM}8)${C_RESET} test raw path: ${C_CYAN}aplay -D hw:0,0 /usr/share/sounds/alsa/Front_Center.wav${C_RESET} works but apps don't → server routing (3-6)\n"
+
+# ONE-PAGE KPIs (lib/page.sh) — what sections 1-4 just reported: cards, the
+# sound server, output volume and who may open the device. No-op when not
+# paged, so --json and the test harness are untouched.
+pg_kpi "🔊" "cards" "${cards_found:-0} cards" -1
+pg_kpi "🎛️" "server" "${SERVER:-none}" -1
+if [[ -n "${v:-}" ]]; then
+    pg_kpi "🔉" "volume" "${v}%" -1
+fi
+if [[ -n "${mutes:-}" ]]; then
+    pg_kpi "🔇" "muted" "${mutes} controls" "${mutes}"
+fi
+if [[ -n "${groups_of:-}" ]]; then
+    if [[ " ${groups_of} " == *" audio "* ]]; then
+        pg_kpi "👤" "audio group" "in group" -1
+    else
+        pg_kpi "👤" "audio group" "NOT in group" -1
+    fi
+fi
 
 if [[ "$FIXME" -eq 1 ]]; then kz_hist_note=""; fi
 

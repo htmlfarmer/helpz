@@ -64,7 +64,6 @@ while [[ $i -lt $# ]]; do
         -h|--help)              SHOW_HELP=1 ;;
         --json)
                 JSON_OUT=1
-                shift
                 # JSON mode: the human report goes to stderr, stdout carries only
                 # the JSON object. fd 4 is opened HERE — before any output — and is
                 # this tool's own real stdout. It is never inherited from a parent
@@ -270,6 +269,29 @@ if has_cmd journalctl; then
         info "${C_DIM}Sample:${C_RESET}"
         journalctl -p err ${SINCE_ARG} --no-pager -q 2>/dev/null | tail -5 | sed 's/^/    /'
     fi
+fi
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the dashboard numbers above, in grid form.
+# pg_kpi is a no-op unless this run is paged; --json/--pid stay untouched.
+# --------------------------------------------------------------------------
+if [[ -n "${load1:-}" ]]; then
+    pg_kpi "📈" "load" "$load1" -1
+fi
+if [[ -n "${up_sec:-}" ]]; then
+    pg_kpi "⏱️" "uptime" "$((up_sec / 3600))h$(((up_sec % 3600) / 60))m" -1
+fi
+if [[ -n "${used_pct:-}" ]]; then
+    pg_kpi "🧠" "ram" "${used_pct}%" "$used_pct"
+fi
+if [[ -n "${df_root:-}" ]]; then
+    pg_kpi "💾" "root fs" "${df_root}%" "$df_root"
+fi
+if [[ -n "${err_count:-}" ]]; then
+    pg_kpi "🔥" "dmesg errs" "$err_count" -1
+fi
+if [[ -n "${jctl_n:-}" ]]; then
+    pg_kpi "📜" "journal errs" "$jctl_n" -1
 fi
 
 # ───────────────────────────────────────────────────────────────────────────

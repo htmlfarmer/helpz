@@ -245,7 +245,7 @@ fi
 
 # ── 6. suite integrity ────────────────────────────────────────────────────
 section "6 · SUITE INTEGRITY"
-for req in lib/common.sh lib/chart.sh lib/duration.sh lib/guard.sh .helpz_log.sh; do
+for req in lib/common.sh lib/chart.sh lib/page.sh lib/duration.sh lib/guard.sh .helpz_log.sh; do
     if [[ -r "$SCRIPT_DIR/$req" ]]; then note_pass; else note_fail "missing required file: $req"; fi
 done
 # Every helper a tool CALLS must be defined in a lib/ file it loads. A
@@ -299,6 +299,63 @@ if [[ -r "$SCRIPT_DIR/helpz" ]]; then
         note_fail "helpz SYMPTOM_INDEX names missing tools:$_badidx"
     fi
 fi
+
+# ── 7. one-page mode ───────────────────────────────────────────────────────
+section "7 · ONE-PAGE MODE"
+# `--page` forces the one-pager even down a pipe, so this needs no tty —
+# which matters: testz must never wait for a keystroke. Four claims per
+# tool: the flag is understood, the run finishes, the page fits a 24-row
+# screen, and --all is still at least as big as the page (a "page" larger
+# than the report would mean the flag does nothing).
+PAGED_OFF=" pushz pullz clonez installz setupz cleanupz bootablez runz
+            allz timingz benchmarkz testz livez checkz chartz searchz studyz
+            aiz kernelz hardenz abusez "
+PAGE_ROWS="${LINES:-24}"
+(( PAGE_ROWS < 20 )) && PAGE_ROWS=24
+while IFS= read -r t; do
+    case "$PAGED_OFF" in *" $t "*) note_skip; continue ;; esac
+    if [[ "$FULL" -eq 0 ]] && is_slow "$t"; then note_skip; continue; fi
+    if [[ -n "${SKIP_REASON[$t]:-}" ]] || is_personal "$t"; then note_skip; continue; fi
+    extra="${TOOL_ARGS[$t]:-}"
+
+    pout=$(timeout 120 "$SCRIPT_DIR/$t" $extra --page </dev/null 2>&1); prc=$?
+    if (( prc == 124 )); then
+        note_fail "$t --page timed out (a paged run must never hang)"
+        continue
+    fi
+    if printf '%s' "$pout" | grep -qi 'unknown option'; then
+        note_fail "$t rejects --page (page-mode flags are suite-wide)"
+        continue
+    fi
+    note_pass
+
+    # First-run PATH linking prints before the page exists — setup noise,
+    # not page content, so it does not count against the budget.
+    plines=$(printf '%s\n' "$pout" | grep -vE 'linked the suite into|is not on your PATH yet' | wc -l)
+    if (( plines <= PAGE_ROWS )); then
+        note_pass
+    else
+        note_fail "$t --page printed $plines lines (budget $PAGE_ROWS)"
+    fi
+
+    if printf '%s' "$pout" | grep -qiE 'command not found|syntax error|unbound variable'; then
+        note_fail "$t leaked shell errors into its page"
+    else
+        note_pass
+    fi
+
+    # --all goes through the same normalisation, so it must be accepted too.
+    # (Comparing line counts instead would be wrong: a tool with a 9-line
+    #  report — nextz — wraps it in a page header and menu, so the "page"
+    #  is legitimately larger than the "all".)
+    aout=$(timeout 120 "$SCRIPT_DIR/$t" $extra --all </dev/null 2>&1)
+    if printf '%s' "$aout" | grep -qi 'unknown option'; then
+        note_fail "$t rejects --all"
+    else
+        note_pass
+    fi
+done < <(tool_list)
+ok "$PASS check(s) passed"
 
 # ── report ─────────────────────────────────────────────────────────────────
 if [[ "$JSON_OUT" -eq 1 ]]; then

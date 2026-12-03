@@ -10,6 +10,10 @@
 # network, Bluetooth, audio, USB, display, OS. Designed for selling a PC,
 # asking AI about compatibility, or planning upgrades.
 #
+# Memory details (DDR4-2666 / PC4-21300 / CL19-19-19-43 / part numbers) are
+# decoded from each module's own SPD EEPROM, which is readable without root;
+# running as sudo adds physical slot labels and the configured speed.
+#
 # Usage:
 #   ./specz                 # full report
 #   ./specz --no-color      # plain output
@@ -40,6 +44,9 @@ SCRIPT_DIR_SPECS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 SCRIPT_DIR="$SCRIPT_DIR_SPECS"
 # shellcheck source=lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh" 2>/dev/null || true
+# SPD decoder — exact DDR type/speed/timings per module (works without root)
+# shellcheck source=lib/spd.sh
+source "$SCRIPT_DIR/lib/spd.sh" 2>/dev/null || true
 [[ -f "$SCRIPT_DIR_SPECS/lib/verdict_log.sh" ]] && source "$SCRIPT_DIR_SPECS/lib/verdict_log.sh"
 if [[ -f "$SCRIPT_DIR/lib/run_comparison.sh" ]]; then source "$SCRIPT_DIR/lib/run_comparison.sh"; fi
 
@@ -52,7 +59,6 @@ while [[ $i -lt $# ]]; do
     --no-color)   NO_COLOR=1 ;;
         --json)
             JSON_OUT=1
-            shift
             # JSON mode: the human report goes to stderr, stdout carries only
             # the JSON object. fd 4 is opened HERE — before any output — and is
             # this tool's own real stdout. It is never inherited from a parent
@@ -74,6 +80,11 @@ DESCRIPTION
   compatibility, or planning upgrades. Covers system, motherboard, BIOS,
   CPU, memory (DDR type/speed/slots/max), GPU, storage, PCI bus, network,
   Bluetooth, audio, USB, display, and OS.
+
+  Memory details are decoded from each module's SPD EEPROM, so they work
+  without root: DDR4 2666 MT/s, PC4-21300, CL19-19-19-43, ranks, voltage,
+  manufacturer and part number, per module. sudo adds physical slot labels
+  and the configured (running) speed.
 
 USAGE
   ./specz                 Full report
@@ -159,7 +170,7 @@ BANNER
   printf "${C_DIM}  v${SCRIPT_VERSION} — %s on %s${C_RESET}\n\n" \
     "$TIMESTAMP" "$HOSTNAME_SHORT"
   if [[ $EUID -ne 0 ]]; then
-    printf "  ${C_YELLOW}${BOLD}⚡ Run with sudo for full memory/BIOS/chassis details${C_RESET}\n"
+    printf "  ${C_YELLOW}${BOLD}⚡ Run with sudo for BIOS/chassis/serial details — memory details come from SPD${C_RESET}\n"
   fi
 fi
 
@@ -407,14 +418,19 @@ if [[ -r /proc/meminfo ]]; then
   JSON_FIELDS+=("\"ram_total_gb\":\"${MEMTOTAL_GB}\"")
 fi
 
-# dmidecode memory details (needs root for full data)
-if [[ $HAVE_DMIDECODE -eq 1 ]]; then
+# dmidecode memory details (needs root).  dmidecode prints its banner on
+# stdout even when it cannot read /dev/mem, so check for real content.
+DMI_MEM=""
+[[ $HAVE_DMIDECODE -eq 1 ]] && DMI_MEM=$(dmi "memory" 2>/dev/null)
+[[ "$DMI_MEM" == *"Memory Device"* ]] || DMI_MEM=""
+
+if [[ -n "$DMI_MEM" ]]; then
   subsec "Physical Memory Array"
 
-  MAX_CAPACITY=$(dmi "memory" 2>/dev/null | awk '/Maximum Capacity/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
-  NUM_DEVICES=$(dmi "memory" 2>/dev/null | awk '/Number Of Devices/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
-  NUM_POPULATED=$(dmi "memory" 2>/dev/null | awk '/Populated/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
-  MEM_ERR_CORR=$(dmi "memory" 2>/dev/null | awk '/Error Correction/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+  MAX_CAPACITY=$(awk '/Maximum Capacity/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
+  NUM_DEVICES=$(awk '/Number Of Devices/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
+  NUM_POPULATED=$(awk '/Populated/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
+  MEM_ERR_CORR=$(awk '/Error Correction/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
 
   field "Max Capacity"       "$MAX_CAPACITY"  "$C_BOLD$C_GREEN"
   field "Total Slots"        "$NUM_DEVICES"
@@ -427,7 +443,6 @@ if [[ $HAVE_DMIDECODE -eq 1 ]]; then
 
   subsec "Individual DIMMs"
 
-  DMI_MEM=$(dmi "memory" 2>/dev/null)
   if [[ -n "$DMI_MEM" ]]; then
     printf "  ${C_DIM}%-6s %-18s %-8s %-12s %-12s %-14s %-10s %-16s${C_RESET}\n" \
       "Slot" "Size" "Type" "Speed" "Mfg Date" "Manufacturer" "Part Number" "Serial"
@@ -470,10 +485,72 @@ if [[ $HAVE_DMIDECODE -eq 1 ]]; then
   fi
 
   # Configured speed (what it's actually running at)
-  CONF_SPEED=$(dmi "memory" 2>/dev/null | awk '/Configured Memory Speed/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+  CONF_SPEED=$(awk '/Configured Memory Speed/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
   [[ -n "$CONF_SPEED" ]] && field "Configured Speed" "$CONF_SPEED" "$C_BOLD$C_YELLOW"
+  JSON_FIELDS+=("\"ram_source\":\"dmidecode\"")
+
+elif declare -f spd_eeproms >/dev/null 2>&1 && [[ -n "$(spd_eeproms)" ]]; then
+  # No root — but every module carries its own Serial Presence Detect EEPROM,
+  # world readable through sysfs, which has the same details (minus the
+  # physical slot labels and the speed the board configured them to run at).
+  SPD_RECS=()
+  SPD_TOTAL_MB=0
+  while IFS= read -r SPD_EEP; do
+    [[ -n "$SPD_EEP" ]] || continue
+    SPD_REC=$(spd_decode "$SPD_EEP" 2>/dev/null) || continue
+    [[ "$SPD_REC" == *"ok=1"* ]] || continue
+    SPD_RECS+=("$SPD_REC")
+    _sz=$(spd_kv size_mb "$SPD_REC"); _sz=${_sz:-0}
+    SPD_TOTAL_MB=$((SPD_TOTAL_MB + _sz))
+  done < <(spd_eeproms)
+
+  if (( ${#SPD_RECS[@]} > 0 )); then
+    SPD0="${SPD_RECS[0]}"
+    SPD_GB=$((SPD_TOTAL_MB / 1024))
+    _sz0=$(spd_kv size_mb "$SPD0"); _sz0=${_sz0:-0}
+    _gb0=$(awk -v m="$_sz0" 'BEGIN{ if (m <= 0) printf "?"; else if (m % 1024 == 0) printf "%d", m/1024; else printf "%.1f", m/1024 }')
+    _ty0=$(spd_kv type "$SPD0"); _sp0=$(spd_kv speed "$SPD0")
+    _pc0=$(spd_kv pc "$SPD0");   _fm0=$(spd_kv form "$SPD0")
+    SPD_FOUND_SUMMARY="${#SPD_RECS[@]} × ${_gb0} GB ${_ty0} ${_sp0} MT/s ${_pc0} (${_fm0})"
+    SPD_SHORT="${#SPD_RECS[@]}×${_gb0}GB ${_ty0}-${_sp0}"
+
+    subsec "Physical Memory Array"
+    field "Populated Slots"  "${#SPD_RECS[@]}"
+    field "Total from SPD"   "${SPD_GB} GB (${SPD_TOTAL_MB} MB)" "$C_BOLD$C_GREEN"
+    field "Module spec"      "${SPD_FOUND_SUMMARY}"
+    info "Max capacity, slot labels and error correction need root — ${C_BOLD}sudo specz${C_RESET}"
+    JSON_FIELDS+=("\"ram_slots_populated\":${#SPD_RECS[@]}")
+    JSON_FIELDS+=("\"ram_spd_mb\":${SPD_TOTAL_MB}")
+
+    subsec "Individual DIMMs (SPD — no root needed)"
+    printf "  ${C_DIM}%-6s %-6s %-5s %-10s %-11s %-13s %-10s %-18s %s${C_RESET}\n" \
+      "Slot" "Size" "Type" "Speed" "Designation" "Timings" "Mfg Date" "Manufacturer" "Part Number"
+    printf "  ${C_DIM}%-6s %-6s %-5s %-10s %-11s %-13s %-10s %-18s %s${C_RESET}\n" \
+      "------" "------" "-----" "----------" "-----------" "-------------" "----------" "--------------------" "--------------"
+    for SPD_REC in "${SPD_RECS[@]}"; do
+      _sz=$(spd_kv size_mb "$SPD_REC"); _sz=${_sz:-0}
+      _gb=$(awk -v m="$_sz" 'BEGIN{ if (m <= 0) printf "?"; else if (m % 1024 == 0) printf "%d", m/1024; else printf "%.1f", m/1024 }')
+      _ty=$(spd_kv type "$SPD_REC"); _sp=$(spd_kv speed "$SPD_REC")
+      printf "  ${C_CYAN}%-6s${C_RESET} ${C_BOLD}%-6s${C_RESET} ${C_GREEN}%-5s${C_RESET} %-10s %-11s %-13s %-10s %-18s %s\n" \
+        "$(spd_kv addr "$SPD_REC")" "${_gb}G" "$_ty" "${_sp:+$_sp MT/s}" \
+        "$(spd_kv pc "$SPD_REC")" "$(spd_kv cas "$SPD_REC")" "$(spd_kv date "$SPD_REC")" \
+        "$(spd_kv mfg "$SPD_REC")" "$(spd_kv part "$SPD_REC")"
+    done
+    printf "  ${C_DIM}Slot = SMBus address; physical labels (DIMM_A1 …) need root${C_RESET}\n"
+
+    _jty=$(spd_kv type "$SPD0"); _jsp=$(spd_kv speed "$SPD0")
+    _jpc=$(spd_kv pc "$SPD0");  _jcl=$(spd_kv cas "$SPD0")
+    JSON_FIELDS+=("\"ram_type\":\"$_jty\"")
+    JSON_FIELDS+=("\"ram_speed_mt\":${_jsp:-0}")
+    JSON_FIELDS+=("\"ram_pc\":\"$_jpc\"")
+    JSON_FIELDS+=("\"ram_timings\":\"CL$_jcl\"")
+    JSON_FIELDS+=("\"ram_dimms\":${#SPD_RECS[@]}")
+    JSON_FIELDS+=("\"ram_source\":\"spd\"")
+  else
+    info "dmidecode needs root and no SPD EEPROM is readable — run with ${C_BOLD}sudo${C_RESET} for DIMM details"
+  fi
 else
-  info "dmidecode not available or not root — run with ${C_BOLD}sudo${C_RESET} for DIMM details"
+  info "dmidecode not available and no SPD EEPROM readable — run with ${C_BOLD}sudo${C_RESET} for DIMM details"
   # Fallback: /proc/meminfo only
   if [[ -r /proc/meminfo ]]; then
     field "Total RAM" "$(humansize $((MEMTOTAL_KB * 1024)))" "$C_BOLD$C_GREEN"
@@ -696,6 +773,10 @@ if [[ -z "$WIFI_IFACE" ]]; then
     fi
   fi
 fi
+
+# Adapter chipsets/drivers and the full Wi-Fi radio spec (bands, channels,
+# generation, MIMO, TX power, rates) are one command away
+info "Adapter chipsets, drivers & radio specs: ${C_BOLD}networkz${C_RESET} (${C_DIM}wifiz${C_RESET} covers Wi-Fi only)"
 
 # ============================================================================
 # SECTION 10: Bluetooth
@@ -1435,7 +1516,10 @@ if [[ $JSON_OUT -eq 0 ]]; then
   hline "${C_BOLD}System:${C_RESET}    ${C_CYAN}${SYS_MANUF:-Unknown} ${SYS_PROD:-}${C_RESET}"
   hline "${C_BOLD}Board:${C_RESET}     ${C_CYAN}${MB_MANUF:-Unknown} ${MB_NAME:-}${C_RESET}"
   hline "${C_BOLD}CPU:${C_RESET}       ${C_CYAN}${CPU_MODEL:-Unknown}${C_RESET}  (${CPU_CPUS:-?} logical)"
-  hline "${C_BOLD}RAM:${C_RESET}       ${C_GREEN}${MEMTOTAL_GB:-?} GB${C_RESET}  ${C_DIM}${MAX_CAPACITY:-?} max${C_RESET}"
+  RAM_DETAIL="${MAX_CAPACITY:-}"
+  [[ -z "$RAM_DETAIL" && -n "${SPD_SHORT:-}" ]] && RAM_DETAIL="${SPD_SHORT}"
+  [[ -z "$RAM_DETAIL" ]] && RAM_DETAIL="max ?"
+  hline "${C_BOLD}RAM:${C_RESET}       ${C_GREEN}${MEMTOTAL_GB:-?} GB${C_RESET}  ${C_DIM}${RAM_DETAIL}${C_RESET}"
   if [[ -n "$GPU_LIST" ]]; then
     GPU_VGA=$(echo "$GPU_LIST" | grep -i 'VGA' | head -1)
     [[ -z "$GPU_VGA" ]] && GPU_VGA=$(echo "$GPU_LIST" | head -1)
@@ -1448,6 +1532,31 @@ if [[ $JSON_OUT -eq 0 ]]; then
   printf "  ${C_BOLD}${C_MAGENTA}║%${BOX_W}s║${C_RESET}\n" ""
   printf "  ${C_BOLD}${C_MAGENTA}╚%${BOX_W}s╝${C_RESET}\n" "$(printf '═%.0s' $(seq 1 $BOX_W))"
   printf "\n"
+fi
+
+# ONE-PAGE KPIs (lib/page.sh) — the headline box above, in grid form.
+# pg_kpi/pg_note are no-ops unless this run is paged, so --ai/--json are safe.
+if [[ -n "${CPU_MODEL:-}" ]]; then
+  pg_note "${CPU_MODEL}"
+fi
+pg_kpi "🖥️" "system" "${SYS_PROD:-?}" -1
+pg_kpi "⚙️" "cpu" "${CPU_CORES:-?}C/${CPU_CPUS:-?}T" -1
+pg_kpi "🧠" "ram" "${MEMTOTAL_GB:-?} GB" -1
+if [[ -n "${TOTAL_DISK_CAP:-}" ]]; then
+  pg_kpi "💾" "storage" "$(humansize "$TOTAL_DISK_CAP")" -1
+fi
+# short GPU model: the name in brackets of the last adapter lspci listed
+# (Quadro K1200 …) — GPU_SHORT above is a 50-char line, too wide for a cell.
+_pz_gpu=""
+if [[ -n "${GPU_LIST:-}" ]]; then
+  while IFS= read -r _pz_line; do
+    [[ "$_pz_line" == *"["*"]"* ]] || continue
+    _pz_g="${_pz_line#*\[}"; _pz_g="${_pz_g%%\]*}"
+    [[ -n "$_pz_g" ]] && _pz_gpu="$_pz_g"
+  done <<< "$GPU_LIST"
+fi
+if [[ -n "$_pz_gpu" ]]; then
+  pg_kpi "🎮" "gpu" "${_pz_gpu:0:16}" -1
 fi
 
 # ============================================================================
@@ -1467,19 +1576,28 @@ if [[ $JSON_OUT -eq 0 ]]; then
 
   # RAM details
   Q_RAM="${MEMTOTAL_GB:-?} GB total"
-  if [[ $HAVE_DMIDECODE -eq 1 ]]; then
+  if [[ -n "$DMI_MEM" ]]; then
     [[ -n "$MAX_CAPACITY" ]] && Q_RAM+=" | max ${MAX_CAPACITY}"
     [[ -n "$NUM_DEVICES" ]] && Q_RAM+=" | ${NUM_DEVICES} slots"
-    DDR_TYPE_Q=$(dmi "memory" 2>/dev/null | awk '/^[[:space:]]*Type:/ && !/Detail|Error/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+    DDR_TYPE_Q=$(awk '/^[[:space:]]*Type:/ && !/Detail|Error/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
     [[ -n "$DDR_TYPE_Q" ]] && Q_RAM+=" | $DDR_TYPE_Q"
     [[ -n "$CONF_SPEED" ]] && Q_RAM+=" | running at $CONF_SPEED"
-    DDR_SPEED_Q=$(dmi "memory" 2>/dev/null | awk '/^[[:space:]]*Speed:/ && !/Configured/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+    DDR_SPEED_Q=$(awk '/^[[:space:]]*Speed:/ && !/Configured/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
     [[ -z "$CONF_SPEED" && -n "$DDR_SPEED_Q" ]] && Q_RAM+=" | $DDR_SPEED_Q"
-    DDR_VOLT=$(dmi "memory" 2>/dev/null | awk '/Configured Voltage/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+    DDR_VOLT=$(awk '/Configured Voltage/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
     [[ -n "$DDR_VOLT" ]] && Q_RAM+=" | $DDR_VOLT"
-    DDR_FORM=$(dmi "memory" 2>/dev/null | awk '/Form Factor/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+    DDR_FORM=$(awk '/Form Factor/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$DMI_MEM")
     [[ -n "$DDR_FORM" ]] && Q_RAM+=" | $DDR_FORM"
     [[ -n "$MEM_ERR_CORR" ]] && Q_RAM+=" | ECC: $MEM_ERR_CORR"
+  elif [[ -n "${SPD0:-}" ]]; then
+    # SPD gives the same headline facts without root
+    Q_RAM+=" | ${#SPD_RECS[@]} modules"
+    [[ -n "${_ty0:-}" ]] && Q_RAM+=" | ${_ty0}"
+    [[ -n "${_sp0:-}" ]] && Q_RAM+=" | ${_sp0} MT/s"
+    [[ -n "${_pc0:-}" ]] && Q_RAM+=" | ${_pc0}"
+    [[ -n "${_fm0:-}" ]] && Q_RAM+=" | ${_fm0}"
+    [[ -n "${_jcl:-}" ]] && Q_RAM+=" | CL${_jcl}"
+    Q_RAM+=" | $(spd_kv mfg "$SPD0") $(spd_kv part "$SPD0")"
   else
     Q_RAM+=" | run with sudo for DDR type/speed/slots"
   fi

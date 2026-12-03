@@ -83,7 +83,6 @@ while [[ $i -lt $# ]]; do
         --quick)     QUICK=1 ;;
         --json)
                 JSON_OUT=1
-                shift
                 # JSON mode: the human report goes to stderr, stdout carries only
                 # the JSON object. fd 4 is opened HERE — before any output — and is
                 # this tool's own real stdout. It is never inherited from a parent
@@ -430,6 +429,17 @@ done <<< "$CMD_OUT"
 
 emit "  %s\n" "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 info "Total active listeners: $TOTAL_LISTENERS (Wildcard/Exposed: $WILDCARD_LISTENERS, Local/Loopback: $LOOPBACK_LISTENERS)"
+
+# ONE-PAGE KPIs (lib/page.sh) — the exposure numbers the audit above just
+# counted. pg_kpi is a no-op unless this run is paged, so --all/--json and
+# pipes keep the exact same report.
+# --------------------------------------------------------------------------
+pg_kpi "🔌" "listeners" "${TOTAL_LISTENERS} total" -1
+if (( TOTAL_LISTENERS > 0 )); then
+    pg_kpi "🌐" "exposed" "${WILDCARD_LISTENERS} wildcard" $(( WILDCARD_LISTENERS * 100 / TOTAL_LISTENERS ))
+fi
+pg_kpi "🔁" "loopback" "${LOOPBACK_LISTENERS} local" -1
+pg_kpi "⚠️" "high risk" "${RISK_CRITICAL} crit ${RISK_HIGH} high" -1
 
 # ---------- Risk Distribution Chart ----------
 if [[ "$JSON_OUT" -eq 0 ]]; then

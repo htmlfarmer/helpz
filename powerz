@@ -106,7 +106,6 @@ while [[ $i -lt ${#ARGS[@]} ]]; do
     --no-color)   NO_COLOR=1 ;;
         --json)
             JSON_OUT=1
-            shift
             # JSON mode: the human report goes to stderr, stdout carries only
             # the JSON object. fd 4 is opened HERE — before any output — and is
             # this tool's own real stdout. It is never inherited from a parent
@@ -211,6 +210,7 @@ HELPEOF
       exit 0 ;;
     --ai)        AI_VERDICT=1 ;;
     --no-ai)     AI_VERDICT=0 ;;
+    --page|--brief|-a|--all|-v|--verbose) ;;   # page-mode flags, honoured by lib/page.sh
     *) echo "Unknown option: $arg (try --help)" >&2; exit 64 ;;
   esac
   i=$((i+1))
@@ -810,6 +810,29 @@ fi
 # SECTION 5: Headline box
 # ============================================================================
 section "POWER HEADLINE"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the headline box below, in grid form.
+# pg_kpi is a no-op unless this run is paged: --all/--json stay untouched.
+# --------------------------------------------------------------------------
+if [[ ${PLUGGED:-0} -eq 1 ]]; then
+  pg_kpi "🔌" "source" "AC" -1
+else
+  pg_kpi "🔌" "source" "battery" -1
+fi
+if [[ "${BAT_PCT:--1}" =~ ^[0-9]+$ ]] && (( BAT_PCT >= 0 )); then
+  pg_kpi "🔋" "battery" "${BAT_PCT}% ${BAT_STATUS}" -1
+  [[ -n "${HEALTH_PCT:-}" ]] && pg_kpi "🩺" "bat health" "${HEALTH_PCT}% design" -1
+fi
+if [[ "${GPU_TEMP_C:-}" =~ ^[0-9]+$ ]]; then
+  pg_kpi "🌡️" "gpu" "${GPU_TEMP_C}°C" "${GPU_TEMP_C}"
+fi
+if [[ "${GPU_UTIL_PCT:-}" =~ ^[0-9]+$ ]]; then
+  pg_kpi "🎮" "gpu util" "${GPU_UTIL_PCT}%" "${GPU_UTIL_PCT}"
+fi
+if [[ -n "${MEM_SLEEP:-}" ]]; then
+  pg_kpi "😴" "suspend" "${MEM_SLEEP}" -1
+fi
 
 if [[ $JSON_OUT -eq 0 ]]; then
   BOX_W=56

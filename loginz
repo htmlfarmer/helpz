@@ -222,6 +222,16 @@ run_summary() {   # $1=1 if called from --dossier (adds report files)
     kpi "$N_ACCEPT" "accepted logins" "$C_CYAN"
     kpi "$UNIQUE_IPS" "unique source IPs" "$C_DIM"
 
+    # ONE-PAGE KPIs (lib/page.sh) — the box above, in grid form.
+    # No-op unless paged; guarded so the no-common.sh fallback still works.
+    if declare -F pg_kpi >/dev/null 2>&1; then
+        pg_kpi "🚫" "failed logins" "$N_FAIL" -1
+        pg_kpi "👻" "invalid probes" "$N_INV" -1
+        pg_kpi "✅" "accepted" "$N_ACCEPT" -1
+        pg_kpi "🌍" "source IPs" "$UNIQUE_IPS" -1
+        pg_kpi "🔓" "breach suspects" "$breach_n" -1
+    fi
+
     if (( N_FAIL + N_INV == 0 )); then
         ok "no failed logins in window — quiet box"; hr; emit_verdict; return 0
     fi

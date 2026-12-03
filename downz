@@ -452,6 +452,16 @@ fi
 echo
 
 # ---------- 9. Final verdict ----------
+# ONE-PAGE KPIs (lib/page.sh) - the four numbers that answer "is it down or
+# is it slow?" before any prose. pg_kpi normalises the percentages itself,
+# and "higher is worse" is the convention: score is inverted so green means
+# good.
+_pct_code=100
+[[ "${FINAL_CODE:-0}" =~ ^[23] ]] && _pct_code=0
+pg_kpi "🌐" "http" "${FINAL_CODE:-?}" "$_pct_code"
+pg_kpi "⏱️" "ttfb" "${TTFB_AVG:-0}ms" "$(( ${TTFB_AVG:-0} / 10 ))"
+pg_kpi "📊" "score" "${VERDICT_SCORE:-?}/100" "$(( 100 - ${VERDICT_SCORE:-100} ))"
+pg_kpi "🔒" "tls" "${PROTO:-?} · ${DAYS_LEFT:-?}d" -1
 printf "${C_BOLD}  ── 9. VERDICT ──${C_RESET}\n"
 if [[ "$VERDICT_SCORE" -ge 90 ]]; then
     OVERALL="${C_GREEN}PASS${C_RESET}"

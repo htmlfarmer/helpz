@@ -62,13 +62,13 @@ declare -A PKG=(
   [dmidecode]=dmidecode [docker]=docker.io [edid-decode]=edid-decode
   [ethtool]=ethtool [faillock]=libpam-pwquality [figlet]=figlet [file]=file
   [find]=findutils [findmnt]=util-linux [fio]=fio [firewall-cmd]=firewalld
-  [free]=procps [git]=git [glxinfo]=mesa-utils [gzip]=gzip [host]=dnsutils
+  [dig]=dnsutils [free]=procps [git]=git [glxinfo]=mesa-utils [gzip]=gzip [host]=dnsutils
   [iostat]=sysstat [ip]=iproute2 [iperf3]=iperf3 [iptables]=iptables
   [iw]=iw [iwconfig]=wireless-tools [journalctl]=systemd [jq]=jq
   [ldd]=libc-bin [lsblk]=util-linux [lscpu]=util-linux [lsof]=lsof
   [lspci]=pciutils [lsusb]=usbutils [mokutil]=mokutil [mpstat]=sysstat
   [nc]=netcat-openbsd [ncat]=nmap [netstat]=net-tools [nft]=nftables
-  [nm]=network-manager [nmcli]=network-manager [nproc]=coreutils
+  [nm]=network-manager [nmcli]=network-manager [nproc]=coreutils [nslookup]=dnsutils
   [nvtop]=nvtop [objdump]=binutils [openssl]=openssl [pactl]=pulseaudio-utils
   [pg_isready]=postgresql-client [pg_lsclusters]=postgresql-client
   [pgrep]=procps [powerprofilesctl]=power-profiles-daemon [ps]=procps
@@ -190,6 +190,16 @@ section "DEPENDENCY REPORT"
 TOTAL_REQ=$(collect_deps | wc -l)
 MISS_N=$(printf '%s\n' "${MISSING[@]:-}" | grep -c . || true)
 info "suite probes for $TOTAL_REQ optional helpers; $MISS_N are missing"
+
+# --------------------------------------------------------------------------
+# ONE-PAGE KPIs (lib/page.sh) — the report's own headline numbers.
+# pg_kpi is a no-op unless this run is paged; --json/--fix stay untouched.
+# --------------------------------------------------------------------------
+pg_kpi "🧰" "probed" "$TOTAL_REQ" -1
+pg_kpi "❌" "missing" "$MISS_N" -1
+pg_kpi "📦" "apt-installable" "${#UNIQ_PKGS[@]}" -1
+pg_kpi "⏭️" "skipped" "${#SKIPPED[@]}" -1
+pg_kpi "🔧" "manual" "${#MANUAL[@]}" -1
 
 if (( MISS_N == 0 )); then
     ok "every optional helper the suite knows about is already installed"

@@ -3,7 +3,7 @@
 # shellcheck source=.helpz_log.sh
 . "$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/.helpz_log.sh"
 # ============================================================================
-# bootablez - Bootable USB creator & stick status checker (with safety rails)
+# bootablez - Bootable USB creator for ISOs, macOS installers & Linux distros
 # ----------------------------------------------------------------------------
 # A guided wizard for the three things that actually matter when you make a
 # bootable stick — find the drive (df + lsblk), unmount everything on it, then
@@ -51,6 +51,7 @@
 #   ./bootablez                            # report, then a menu: write / verify / show commands
 #   ./bootablez --status                   # check everything, write nothing
 #   ./bootablez --list                     # list candidate drives, write nothing
+#   ./bootablez --history                  # recorded write speeds — the ETA's basis
 #   ./bootablez --scan ~/Downloads         # where to look for .iso files
 #   ./bootablez --iso x.iso --device /dev/sdX --yes --verify
 #   ./bootablez --json                     # machine-readable summary
@@ -72,6 +73,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 ISO=""
 TARGET=""
 LIST_ONLY=0
+HISTORY_ONLY=0
 DRY_RUN=0
 ASSUME_YES=0
 FORCE=0
@@ -93,6 +95,14 @@ TARGET_SIZE=0
 BYTES_WRITTEN=0
 WRITE_DURATION=0
 AVG_BPS=0
+# Real-world write history: every finished write is measured and kept, so
+# the next ETA starts from a number THIS machine produced instead of from
+# nothing. See eta_seconds()/history_stats()/write_history_record().
+WRITE_HISTORY="${BOOTABLEZ_WRITE_HISTORY:-$HOME/.cache/bootablez/writes.tsv}"
+PREDICT_BPS=0      # median B/s from history — seeds the ETA until live data exists
+PREDICT_S=0        # what that predicts for THIS image (shown as the eta check)
+HIST_N=0           # past writes the prediction was taken from
+HIST_SAME=0        # 1 = those writes were to this same model of stick
 VERIFIED=0
 UNMOUNTED=0
 NORMALIZED_FROM=""
@@ -131,6 +141,37 @@ BOOT_SHOWN=0
 # set by build_device_list: a USB-attached disk exists (even if unusable)
 USB_SEEN=0
 
+# macOS installer media: Apple's .dmg files are UDIF containers, not disk
+# images, and the full offline installer has to be assembled inside an HFS+
+# volume. lib/macos.sh knows how; these flags turn it on.
+MACOS_LIST=0
+MACOS_DOWNLOAD=0
+MACOS_BUILD=0
+VERIFY_MACOS=0
+DIAGNOSE=0
+MACOS_VER=""
+# the distribution to fetch an installer ISO for, and the flag that lists them
+DISTRO=""
+DISTRO_LIST=0
+# --windows-boots=ISO → put the Windows boot SET on a stick too small for
+# the whole installer ISO
+WINDOWS_BOOTS=0
+WINDOWS_BOOTS_ISO=""
+# --windows-usb=ISO → the whole Windows USB built the way a real one is built
+WINDOWS_USB=0
+WINDOWS_USB_ISO=""
+# where the macOS media was fetched, and the assembled image
+MACOS_MEDIA_DIR=""
+MACOS_IMG=""
+# the distribution image that was fetched, and the file it landed in
+DISTRO_ISO=""
+# what kind of image we are holding: iso | macos | raw
+IMAGE_KIND=""
+# the file the user pointed at, before a .dmg was unwrapped
+IMAGE_SOURCE=""
+# set when a .dmg was converted, so the report can say so
+CONVERTED=""
+
 # ---------- Args ----------
 ARGS=("$@")
 i=0
@@ -142,10 +183,26 @@ while [[ $i -lt $# ]]; do
     --device=*)   TARGET="${arg#--device=}" ;;
     --device|-d)  i=$((i+1)); TARGET="${ARGS[$i]:-}" ;;
     --list)       LIST_ONLY=1 ;;
+    --history)    HISTORY_ONLY=1 ;;
     --status)     STATUS_ONLY=1 ;;
     --scan=*)     SCAN_DIR="${arg#--scan=}" ;;
     --scan)       i=$((i+1)); SCAN_DIR="${ARGS[$i]:-}" ;;
     --dry-run)    DRY_RUN=1 ;;
+    --macos-list) MACOS_LIST=1 ;;
+    --macos-download=*) MACOS_DOWNLOAD=1; MACOS_VER="${arg#--macos-download=}" ;;
+    --macos-download) i=$((i+1)); MACOS_DOWNLOAD=1; MACOS_VER="${ARGS[$i]:-}" ;;
+    --macos-build=*) MACOS_BUILD=1; MACOS_VER="${arg#--macos-build=}" ;;
+    --macos-build) i=$((i+1)); MACOS_BUILD=1; MACOS_VER="${ARGS[$i]:-}" ;;
+    --macos)      MACOS_LIST=1 ;;
+    --verify-macos) VERIFY_MACOS=1 ;;
+    --diagnose)   DIAGNOSE=1 ;;
+    --distro=*)   DISTRO="${arg#--distro=}" ;;
+    --distro)     i=$((i+1)); DISTRO="${ARGS[$i]:-}" ;;
+    --distro-list) DISTRO_LIST=1 ;;
+    --windows-boots=*) WINDOWS_BOOTS=1; WINDOWS_BOOTS_ISO="${arg#--windows-boots=}" ;;
+    --windows-boots) WINDOWS_BOOTS=1 ;;
+    --windows-usb=*) WINDOWS_USB=1; WINDOWS_USB_ISO="${arg#--windows-usb=}" ;;
+    --windows-usb) WINDOWS_USB=1 ;;
     --yes|-y)     ASSUME_YES=1 ;;
     --force)      FORCE=1 ;;
     --verify)     VERIFY=1 ;;
@@ -184,7 +241,33 @@ USAGE
                                          Show the plan, write nothing
   ./bootablez --iso x.iso --device /dev/sdX --yes --verify
                                          Non-interactive, verify afterwards
+  ./bootablez --macos-list               What macOS installers Apple's catalog offers
+  ./bootablez --macos-download 10.13     Fetch that macOS version's installer media
+  ./bootablez --macos-build 10.13        Assemble a bootable offline macOS image
+  ./bootablez --verify-macos --device /dev/sdX
+                                         Is there really an installer on this stick?
+  ./bootablez --diagnose --device /dev/sdX
+                                         What's wrong, and the one line to fix it
+  ./bootablez --distro ubuntu            Fetch a distro's installer ISO and write it
+  ./bootablez --distro-list              Which distro images are on offer
+  ./bootablez --windows-boots Windows.iso --device /dev/sdX
+                                         Boot set only — for a small stick
   ./bootablez --json                     Machine-readable summary
+
+LINUX DISTRIBUTIONS
+  --distro fetches the distribution's own current image and checks it against
+  the checksum the distribution publishes, so nothing unverified is ever
+  written to a stick. No version is hard-coded: each distribution's index is
+  read and the newest image it offers is used. Supported: ubuntu, debian,
+  archlinux, fedora, linuxmint.
+
+macOS
+  A .dmg is a UDIF container around a disk image, not a disk image — writing
+  one to a stick with dd gives a stick that will not boot. bootablez unwraps
+  it (lib/macimg.py) and tells you the image is a macOS installer.
+  --macos-build goes further: it assembles the recovery system AND the OS
+  payload into one HFS+ volume, which is what makes the install work with
+  no network at all.
 
 WHAT A BARE RUN GIVES YOU
   · df, plus every disk and whether bootablez would touch it (and why not)
@@ -223,7 +306,29 @@ OPTIONS
   --device=DEV      Target disk, e.g. /dev/sdb (bare "sdb" also works)
   --status          Inspect and advise only — never write
   --list            List candidate drives and exit
+  --history         Show the recorded write speeds the ETA is built from
   --scan=DIR        Extra directory to search for .iso files
+  --macos-list      List the macOS installer media Apple's catalog offers
+  --macos-download=VER
+                    Download that macOS version's installer media
+  --macos-build=VER Assemble a bootable macOS image (recovery + payload) and
+                    write it like any other image
+  --verify-macos --device=DEV
+                    Mount the stick read-only and check that the installer
+                    app, its payload and boot.efi are actually on it — the
+                    answer to "will this come up as damaged?"
+  --diagnose --device=DEV
+                    Read-only health check: is the image built, blessed and
+                    journaled, did the last write cover it, is the stick
+                    reading 0 B, do the bytes match — then the ONE command
+                    to run next, or "nothing to do, boot it".
+  --distro=NAME    Fetch that distribution's installer ISO (verified against
+                    the distribution's published checksum) and write it
+  --distro-list    List the installer images the supported distributions offer
+  --windows-boots=ISO
+                    Put the Windows BOOT SET on a stick too small for the
+                    whole installer ISO — about 600 MB of firmware files,
+                    enough to boot into Windows Setup
   --dry-run         Run every safety check and print the plan; write nothing
   --yes, -y         Skip the type-the-device confirmation (scripts)
   --force           Allow a non-removable or drive-sized target
@@ -284,6 +389,10 @@ done
 # ---------- shared library ----------
 # shellcheck source=lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh" 2>/dev/null || true
+# shellcheck source=lib/macos.sh
+source "$SCRIPT_DIR/lib/macos.sh" 2>/dev/null || true
+# shellcheck source=lib/distros.sh
+source "$SCRIPT_DIR/lib/distros.sh" 2>/dev/null || true
 [[ -z "${C_RESET:-}" ]] && { C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_RED=$'\033[31m'; C_YELLOW=$'\033[33m'; C_GREEN=$'\033[32m'; C_CYAN=$'\033[36m'; C_MAGENTA=$'\033[35m'; }
 if [[ "${AI_VERDICT}" == "1" ]]; then
     # shellcheck source=lib/ai.sh
@@ -398,7 +507,11 @@ rotational_of() {
 volume_label() {
     local f="$1"
     [[ -r "$f" ]] || return 0
-    [[ "$(dd if="$f" bs=1 skip=32769 count=5 2>/dev/null)" == "CD001" ]] || return 0
+    # tr strips the NULs BEFORE bash captures the substitution: a non-ISO file
+    # has arbitrary bytes at 32769, and bash warns "ignored null byte in
+    # input" for every NUL it has to drop — a shell warning on stderr from a
+    # function that is only supposed to answer "is this an ISO?".
+    [[ "$(dd if="$f" bs=1 skip=32769 count=5 2>/dev/null | tr -d '\000')" == "CD001" ]] || return 0
     dd if="$f" bs=1 skip=32808 count=32 2>/dev/null | tr -d '\000' | sed 's/[[:space:]]*$//'
 }
 
@@ -443,7 +556,7 @@ _scan_dir() {
         ISO_LIST_DIR+=("$d")
         ISO_LIST_SIZE+=("$(stat -c %s -- "$f" 2>/dev/null || echo 0)")
         ISO_LIST_LABEL+=("$(volume_label "$f")")
-    done < <(find "$d" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.img' \) 2>/dev/null | sort)
+    done < <(find "$d" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.img' -o -iname '*.dmg' \) 2>/dev/null | sort)
 }
 
 # layouts_match <iso> <dev> → 0 the partition tables agree, 1 they differ,
@@ -509,6 +622,7 @@ rec() { printf "  ${C_CYAN}#%d${C_RESET} → %s\n" "$1" "$2"; }
 # labels, /sys supplies capacity and the rotational flag.
 usb_status() {
     ST_LEVEL="ok"; ST_VERDICT=""; ST_NOTES=(); ST_PARTS=(); ST_ISO_LABEL=""
+    ST_MACOS=0
     local dev="$1" size nparts line
     size=$(lsblk1 -dbno SIZE "$dev")
 
@@ -527,7 +641,7 @@ usb_status() {
         return 0
     fi
 
-    local has_iso=0 has_esp=0 seen_fs=0 name fs label ptype
+    local has_iso=0 has_esp=0 seen_fs=0 name fs label ptype has_macos=0
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         [[ "$(field "$line" TYPE)" == "part" ]] || continue
@@ -541,6 +655,10 @@ usb_status() {
         # "EFI (FAT-12/16/32)" — an equality test here made a perfectly good
         # Arch stick read QUESTIONABLE with "no EFI system partition".
         [[ "$ptype" == *EFI* ]] && has_esp=1
+        # A macOS installer stick is an Apple HFS+ partition, not ISO9660: the
+        # recovery system lives in it. Linux reports the filesystem as
+        # "hfsplus" and the partition type as "Apple HFS".
+        [[ "$fs" == "hfsplus" || "$ptype" == *Apple* || "$ptype" == *HFS* ]] && has_macos=1
     # -nP: --pairs is mutually exclusive with --list, so "-ln -P" fails
     # outright and silently yields zero rows
     done < <(lsblk -nP -o NAME,FSTYPE,LABEL,TYPE,PARTTYPENAME "$dev" 2>/dev/null)
@@ -554,6 +672,16 @@ usb_status() {
 
     if (( has_iso && has_esp )); then
         ST_VERDICT="BOOTABLE — installer image present, with an EFI system partition"
+    elif (( has_macos )); then
+        ST_MACOS=1
+        # An Apple HFS+ partition proves an image LANDED, not that an
+        # installer is in it. The stick that came back "damaged" from the Mac
+        # passed this very line — a healthy HFS+ volume and no usable payload
+        # in it. So state what is known and name the command that checks the
+        # rest, instead of printing a tick nobody earned.
+        ST_LEVEL="warn"
+        ST_VERDICT="macOS installer volume present — contents NOT verified"
+        ST_NOTES+=("check the installer app, its payload and boot.efi with: ./bootablez --verify-macos --device $dev")
     elif (( has_iso )); then
         ST_LEVEL="warn"
         ST_VERDICT="QUESTIONABLE — image present but no EFI system partition (BIOS-only boot?)"
@@ -647,6 +775,16 @@ boot_instructions() {
     BOOT_SHOWN=1
     local img="${1:-}" model="${2:-}"
 
+    # macOS media boots a Mac, not this PC: the keys are Option on a Mac
+    # keyboard and Alt on a PC one, and Apple Silicon wants the Power button.
+    if [[ "${IMAGE_KIND:-}" == "macos" || "${ST_MACOS:-0}" == "1" ]]; then
+        section "HOW TO BOOT IT (macOS)"
+        if declare -F macos_boot_help >/dev/null 2>&1; then
+            macos_boot_help
+        fi
+        return 0
+    fi
+
     local vendor="" product=""
     [[ -r /sys/class/dmi/id/sys_vendor ]] && vendor=$(tr -d '\n' < /sys/class/dmi/id/sys_vendor)
     [[ -r /sys/class/dmi/id/product_name ]] && product=$(tr -d '\n' < /sys/class/dmi/id/product_name)
@@ -692,6 +830,19 @@ boot_instructions() {
         printf "  ${C_BOLD}3.${C_RESET} Missed it? Setup key is ${C_BOLD}%s${C_RESET} ${C_DIM}→ Boot Order, put the USB first${C_RESET}\n" "$setupkey"
     fi
 
+    # The key itself never changes between keyboards — but whether it WORKS
+    # often does: on laptops and on Apple hardware the F-keys are media keys
+    # first, which is the usual reason "I tapped F12 and nothing happened".
+    printf "\n  ${C_BOLD}keyboards${C_RESET}\n"
+    printf "    ${C_DIM}· the key above is the same on a PC/Windows keyboard and an Apple keyboard${C_RESET}\n"
+    printf "    ${C_DIM}· F-keys doing brightness/volume instead? hold ${C_BOLD}Fn${C_RESET}${C_DIM} with it (FnLock off)${C_RESET}\n"
+    case "${vendor,,}" in
+        *apple*)
+            printf "    ${C_DIM}· on a Mac keyboard that is ${C_BOLD}Option (⌥)${C_RESET}${C_DIM} — ${C_BOLD}Alt${C_RESET}${C_DIM} on a PC keyboard${C_RESET}\n"
+            printf "    ${C_DIM}· Apple Silicon Macs cannot boot x86 USB media at all${C_RESET}\n"
+            ;;
+    esac
+
     # Arch's installer is not signed for Secure Boot by default
     if [[ "${img,,}" == *arch* ]]; then
         printf "  ${C_YELLOW}!${C_RESET} Arch's installer is not signed for Secure Boot — if it is rejected\n"
@@ -702,6 +853,7 @@ boot_instructions() {
     printf "    ${C_DIM}· try a USB 2 port — some firmwares ignore USB 3 during boot${C_RESET}\n"
     printf "    ${C_DIM}· turn off Windows Fast Startup (it hibernates and locks the disk)${C_RESET}\n"
     printf "    ${C_DIM}· check UEFI vs Legacy/CSM in setup — the stick may show in only one${C_RESET}\n"
+    printf "    ${C_DIM}· already sitting in Linux? efibootmgr -v shows what the firmware kept${C_RESET}\n"
     printf "\n"
     return 0
 }
@@ -845,13 +997,78 @@ check_iso() {
     # 32-byte volume ID at 32808.
     ISO9660=0
     ISO_LABEL=""
-    if [[ "$(dd if="$ISO" bs=1 skip=32769 count=5 2>/dev/null)" == "CD001" ]]; then
+    if [[ "$(dd if="$ISO" bs=1 skip=32769 count=5 2>/dev/null | tr -d '\000')" == "CD001" ]]; then
         ISO9660=1
         ISO_LABEL=$(volume_label "$ISO")
+        IMAGE_KIND="iso"
     else
-        warn "does not look like an ISO9660 image — fine for a raw .img, wrong for anything else"
+        # Not an ISO. Before calling it "just a raw .img", ask what it really
+        # is: Apple's installers are UDIF containers wrapping a disk image,
+        # and writing one of those to a stick produces a stick that will NOT
+        # boot — the payload inside is compressed. Unwrap it first.
+        local kind
+        macimg_probe "$ISO"
+        kind="$PROBE_KIND"
+        if [[ "$kind" == "udif" ]]; then
+            local unwrapped
+            unwrapped=$(macimg_unwrap "$ISO") || {
+                warn "this .dmg could not be unwrapped — needs python3"
+                return 1
+            }
+            IMAGE_SOURCE="$path"
+            ISO="$unwrapped"
+            ISO_SIZE=$(stat -c %s -- "$ISO" 2>/dev/null || echo 0)
+            macimg_probe "$ISO"
+            kind="$PROBE_KIND"
+        fi
+        if [[ "$kind" == "macos" ]]; then
+            IMAGE_KIND="macos"
+            # Apple's own installer disk images ship an EMPTY EFI system
+            # partition — the loader lives in the HFS+ volume instead. If
+            # NEITHER is there, the stick would come up with nothing to
+            # boot, and saying so is the whole point of looking.
+            if [[ "$(printf '%s' "${PROBE_OUT:-}" | sed -n 's/^boot=//p' | head -1)" == "0" ]]; then
+                warn "this macOS image has no EFI loader and no startup file — writing it to a stick will NOT boot"
+                warn "  use the recovery image (BaseSystem.dmg) or --macos-build, which assembles one"
+            fi
+        else
+            IMAGE_KIND="raw"
+            warn "not an ISO9660 image and not a macOS installer either — treated as a raw disk image"
+        fi
     fi
     return 0
+}
+
+# macimg_probe <file> → sets PROBE_KIND and PROBE_OUT
+# NOT called in a command substitution: a subshell would swallow the globals.
+macimg_probe() {
+    PROBE_OUT=""
+    PROBE_KIND="raw"
+    [[ -f "$(macimg_script)" ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    PROBE_OUT=$(python3 "$(macimg_script)" probe "$1" 2>/dev/null)
+    local k
+    k=$(printf '%s' "$PROBE_OUT" | sed -n 's/^kind=//p' | head -1)
+    [[ -n "$k" ]] && PROBE_KIND="$k"
+    return 0
+}
+
+# macimg_unwrap <file.dmg> → path of the raw disk image (cached)
+macimg_unwrap() {
+    [[ -f "$(macimg_script)" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    local cache out
+    cache="${TMPDIR:-/tmp}/bootablez-macos"
+    mkdir -p "$cache" 2>/dev/null || return 1
+    out="$cache/$(basename "$1" .dmg).raw"
+    if [[ ! -s "$out" ]] || (( $(stat -c %s -- "$out" 2>/dev/null || echo 0) < $(stat -c %s -- "$1") )); then
+        # every message goes to stderr: stdout here is the return value, and
+        # a chatty line in it would be taken for the filename
+        info "unwrapping the .dmg — Apple's installers are containers, not disk images" >&2
+        # the converter's progress goes to stderr too
+        python3 "$(macimg_script)" dmg2raw "$1" "$out" >&2 || return 1
+    fi
+    printf '%s' "$out"
 }
 
 # ---------- device inventory ----------
@@ -1161,6 +1378,43 @@ confirm_target() {
     printf "\n"
 }
 
+# confirm_heavy <what> [hint] — ask before work that takes minutes and
+# gigabytes.
+#
+# Everything goes to stderr: macos_download is called inside $(…), where
+# stdout IS the return value, so a prompt printed there would be swallowed —
+# or worse, become part of the returned path.
+#
+# The erase box (confirm_target) runs AFTER this, because it needs an image
+# to exist first. Without a check here, --macos-build would pull ~5 GB from
+# Apple and assemble an ~8 GB image before anyone was ever asked anything.
+# --yes skips it exactly like the erase box; with no terminal it refuses
+# rather than guessing.
+confirm_heavy() {
+    local what="$1" hint="${2:-}"
+    if (( ${ASSUME_YES:-0} )); then
+        info "confirmation skipped (--yes) — $what" >&2
+        return 0
+    fi
+    if (( ! ${INTERACTIVE:-0} )); then
+        printf "  ${C_RED}✗${C_RESET} refusing to start without confirmation (no terminal attached)\n" >&2
+        printf "  ${C_DIM}add --yes when you are certain: ./bootablez --macos-build 10.13 --yes${C_RESET}\n" >&2
+        return 1
+    fi
+    printf "\n  ${C_BOLD}ABOUT TO DO:${C_RESET} %s\n" "$what" >&2
+    [[ -n "$hint" ]] && printf "  ${C_DIM}%s${C_RESET}\n" "$hint" >&2
+    printf "  ${C_DIM}nothing has been downloaded or written yet${C_RESET}\n" >&2
+    printf "  Type ${C_BOLD}yes${C_RESET} to continue: " >&2
+    local ans=""
+    IFS= read -r ans || ans=""
+    if [[ "$ans" != "yes" ]]; then
+        printf "\n  ${C_YELLOW}✗${C_RESET} stopped before starting — nothing was downloaded, nothing was written.\n" >&2
+        return 1
+    fi
+    printf "\n" >&2
+    return 0
+}
+
 ensure_sudo() {
     (( DRY_RUN )) && return 0
     [[ $EUID -eq 0 ]] && return 0
@@ -1224,6 +1478,136 @@ unmount_target() {
     fi
 }
 
+# ---------- real-world write history (what the ETA is built from) ----------
+# The live panel cannot know anything during its first seconds: it divides a
+# few megabytes by one second, so the ETA swung from 35 min to 7 min and then
+# landed somewhere else entirely — and the speed measured at the END of a
+# write was thrown away, so the next write started from nothing again.
+#
+# Every finished write is now measured and kept in WRITE_HISTORY, the median
+# of those numbers seeds the next ETA, and the live average takes over once it
+# has 8 s / 64 MB of its own data.
+
+# eta_seconds <bytes> <total> <elapsed> <predicted_bps> → seconds remaining
+eta_seconds() {
+    local bytes="$1" total="$2" elapsed="$3" pred="${4:-0}"
+    (( total > 0 )) || { printf '0'; return 0; }
+    (( bytes > total )) && bytes=$total
+    (( bytes < 0 )) && bytes=0
+    (( elapsed < 1 )) && elapsed=1
+    local avg=$(( bytes / elapsed ))
+    (( avg < 1 )) && avg=1
+    local rate="$avg"
+    # Only while the live average is still BELOW what history says — that is
+    # the cold start, a few megabytes divided by one second. Once the live
+    # number reaches the prediction (or beats it) the history has nothing to
+    # add and must not drag the ETA around; after 8 s / 64 MB it is dropped
+    # entirely, whatever the two of them say.
+    if [[ "$pred" =~ ^[0-9]+$ ]] && (( pred > 0 && avg < pred )); then
+        local we=$(( elapsed * 100 / 8 )) wb=$(( bytes * 100 / 67108864 ))
+        (( we > 100 )) && we=100
+        (( wb > 100 )) && wb=100
+        local w=$we
+        (( wb < w )) && w=$wb
+        rate=$(( (w * avg + (100 - w) * pred) / 100 ))
+        (( rate < 1 )) && rate=1
+    fi
+    local eta=$(( (total - bytes) / rate ))
+    (( eta < 0 )) && eta=0
+    printf '%s' "$eta"
+}
+
+# history_stats <model> — fill HIST_N / HIST_SAME / PREDICT_BPS from the log.
+# Writes to the same model of stick win; with none recorded yet it falls back
+# to every write, because "this machine's USB port does ~20 MB/s" is a far
+# better guess than no guess at all.
+history_stats() {
+    local model="${1:-}" f="$WRITE_HISTORY" all same use
+    HIST_N=0; HIST_SAME=0; PREDICT_BPS=0
+    [[ -r "$f" ]] || return 0
+    all=$(awk -F'\t' '/^#/ || NF < 6 { next } { print $6 }' "$f" 2>/dev/null)
+    [[ -n "$all" ]] || return 0
+    same=$(awk -F'\t' -v m="$model" \
+        '/^#/ || NF < 6 { next } m != "" && $2 == m { print $6 }' "$f" 2>/dev/null)
+    use="$all"
+    if [[ -n "$same" ]]; then use="$same"; HIST_SAME=1; fi
+    HIST_N=$(printf '%s\n' "$use" | grep -c .)
+    # the MEDIAN, not the mean: one dying stick must not skew every ETA after it
+    PREDICT_BPS=$(printf '%s\n' "$use" | sort -n \
+        | awk '{ a[NR] = $1 } END { if (NR) print a[int((NR + 1) / 2)] }')
+    [[ "$PREDICT_BPS" =~ ^[0-9]+$ ]] || PREDICT_BPS=0
+    return 0
+}
+
+# write_history_record — append the write that just finished. Tab-separated,
+# bounded: this file IS the real-world data the next ETA is computed from.
+write_history_record() {
+    (( BYTES_WRITTEN > 0 )) || return 0
+    local dur="$WRITE_DURATION" avg="$AVG_BPS" model
+    [[ "$dur" =~ ^[0-9]+$ ]] && (( dur > 0 )) || return 0
+    [[ "$avg" =~ ^[0-9]+$ ]] || return 0
+    model=$(lsblk1 -dn -o MODEL "$TARGET" 2>/dev/null | tr -s '[:space:]' ' ')
+    model="${model# }"; model="${model% }"
+    model="${model:-unknown}"
+    mkdir -p "$(dirname -- "$WRITE_HISTORY")" 2>/dev/null || return 0
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$(date +%s)" "$model" "$TARGET_SIZE" "$BYTES_WRITTEN" "$dur" "$avg" \
+        >> "$WRITE_HISTORY" 2>/dev/null || return 0
+    # bounded: the oldest rows fall off the top
+    local n tmp
+    n=$(grep -vc '^#' "$WRITE_HISTORY" 2>/dev/null || true)
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    if (( n > 100 )); then
+        tmp=$(mktemp "${WRITE_HISTORY}.XXXXXX" 2>/dev/null) || return 0
+        { grep '^#' "$WRITE_HISTORY" 2>/dev/null
+          grep -v '^#' "$WRITE_HISTORY" 2>/dev/null | tail -100; } > "$tmp" 2>/dev/null \
+            && mv -f "$tmp" "$WRITE_HISTORY" 2>/dev/null \
+            || rm -f "$tmp" 2>/dev/null
+    fi
+    return 0
+}
+
+# write_history_report — `--history`: what this machine has actually done,
+# newest first, plus the number the next write will open its ETA with.
+write_history_report() {
+    local f="$WRITE_HISTORY" rows
+    printf "  ${C_DIM}log: %s${C_RESET}\n\n" "${f/#$HOME/~}"
+    rows=$(grep -v '^#' "$f" 2>/dev/null | awk -F'\t' 'NF >= 6')
+    if [[ -z "$rows" ]]; then
+        info "no writes recorded yet — the first one becomes the baseline"
+        return 0
+    fi
+    table_begin "WHEN" "STICK" "IMAGE" "TOOK" "SPEED"
+    # a here-string, NOT a pipeline: `printf | while` would run table_row in a
+    # subshell and _TBL_ROWS would be gone by the time table_end looks at it
+    while IFS=$'\t' read -r ts model tgt bytes dur avg; do
+        [[ "$ts" =~ ^[0-9]+$ ]] || continue
+        table_row "$(date -d "@$ts" '+%m-%d %H:%M' 2>/dev/null)" \
+            "$(trunc "$model" 18)" "$(humansize "$bytes")" \
+            "$(fmt_dur "$dur")" "$(humansize "$avg")/s"
+    done <<< "$rows"
+    table_end
+
+    # the machine-wide baseline, then the one that applies to a stick that is
+    # plugged in right now — that is the number the next ETA opens with
+    history_stats ""
+    printf "\n  ${C_DIM}median of %d recorded write(s): %s/s${C_RESET}\n" \
+        "$HIST_N" "$(humansize "$PREDICT_BPS")"
+    if (( ${#CAND[@]} > 0 )); then
+        history_stats "$(lsblk1 -dn -o MODEL "${CAND[0]}" 2>/dev/null | tr -s '[:space:]' ' ')"
+        if (( PREDICT_BPS > 0 )); then
+            if (( HIST_SAME )); then
+                printf "  ${C_DIM}next write to %s starts from its own median: %s/s${C_RESET}\n" \
+                    "${CAND[0]}" "$(humansize "$PREDICT_BPS")"
+            else
+                printf "  ${C_DIM}next write to %s has no history of its own — using this machine's median: %s/s${C_RESET}\n" \
+                    "${CAND[0]}" "$(humansize "$PREDICT_BPS")"
+            fi
+        fi
+    fi
+    return 0
+}
+
 # ---------- dd with a live progress panel ----------
 # dd writes its progress to stderr as \r-separated records roughly once a
 # second:  "1224736768 bytes (1.2 GB, 1.1 GiB) copied, 3.00275 s, 408 MB/s"
@@ -1236,7 +1620,7 @@ unmount_target() {
 RP_LINES=0
 
 render_progress() {
-    local errlog="$1" total="$2" t0="$3"
+    local errlog="$1" total="$2" t0="$3" pred="${4:-0}"
     local line bytes pct elapsed avg eta inst bl l1 l2
     line=$(tr '\r' '\n' < "$errlog" 2>/dev/null | grep -E '^[0-9]+ bytes .* copied' | tail -1)
     [[ -z "$line" ]] && return 0
@@ -1249,7 +1633,7 @@ render_progress() {
     (( elapsed < 1 )) && elapsed=1
     avg=$(( bytes / elapsed ))
     (( avg < 1 )) && avg=1
-    eta=$(( (total - bytes) / avg ))
+    eta=$(eta_seconds "$bytes" "$total" "$elapsed" "$pred")
     # dd's own trailing rate is the near-instant one; ours is the average.
     # Extract ONLY the rate token: when dd fails it appends its error with no
     # preceding newline, so the raw tail can read
@@ -1280,6 +1664,22 @@ run_dd() {
     local full_cmd="dd bs=4M if=\"$ISO\" of=\"$TARGET\" status=progress oflag=direct conv=fsync"
     info "command: ${C_BOLD}$full_cmd${C_RESET}"
 
+    # What the ETA opens with: the speed this machine has actually
+    # measured, not a guess. Recorded again below once this write ends.
+    local model
+    model=$(lsblk1 -dn -o MODEL "$TARGET" 2>/dev/null | tr -s '[:space:]' ' ')
+    model="${model# }"; model="${model% }"
+    history_stats "$model"
+    PREDICT_S=0
+    (( PREDICT_BPS > 0 )) && PREDICT_S=$(( ISO_SIZE / PREDICT_BPS ))
+    if (( HIST_N > 0 )); then
+        local scope="on this machine"
+        (( HIST_SAME )) && scope="to this stick"
+        info "history: $HIST_N past write(s) $scope — median $(humansize "$PREDICT_BPS")/s → this image ≈ $(fmt_dur "$PREDICT_S")"
+    else
+        info "history: no writes recorded yet — this one becomes the baseline"
+    fi
+
     if (( DRY_RUN )); then
         printf "\n  ${C_YELLOW}${C_BOLD}DRY RUN${C_RESET} — nothing was written. It would run:\n"
         local m
@@ -1299,6 +1699,9 @@ run_dd() {
     dd --help 2>&1 | grep -qi progress && have_progress=1
 
     for attempt in 0 1; do
+        # per attempt: a rejected oflag=direct must not age the average
+        # (and with it the ETA) with time in which nothing was written
+        t0=$(date +%s)
         local -a args=(bs=4M "if=$ISO" "of=$TARGET" conv=fsync)
         (( have_progress )) && args+=(status=progress)
         (( attempt == 0 )) && args+=(oflag=direct)
@@ -1319,7 +1722,7 @@ run_dd() {
             rm -f "$done_flag"
             RP_LINES=0
             ( while :; do
-                render_progress "$errlog" "$ISO_SIZE" "$t0"
+                render_progress "$errlog" "$ISO_SIZE" "$t0" "$PREDICT_BPS"
                 [[ -f "$done_flag" ]] && exit 0
                 sleep 0.4
               done ) & pollpid=$!
@@ -1344,7 +1747,16 @@ run_dd() {
             # `bootablez | tee log` still shows progress
             ( while :; do
                 _pl=$(tr '\r' '\n' < "$errlog" 2>/dev/null | grep -E '^[0-9]+ bytes .* copied' | tail -1)
-                [[ -n "$_pl" ]] && printf '  %s\n' "$_pl"
+                if [[ -n "$_pl" ]]; then
+                    _pb=${_pl%% *}
+                    if [[ "$_pb" =~ ^[0-9]+$ ]]; then
+                        _pe=$(( $(date +%s) - t0 ))
+                        printf '  %s · ETA %s\n' "$_pl" \
+                            "$(fmt_dur "$(eta_seconds "$_pb" "$ISO_SIZE" "$_pe" "$PREDICT_BPS")")"
+                    else
+                        printf '  %s\n' "$_pl"
+                    fi
+                fi
                 sleep 5
               done ) & pollpid=$!
             sudo_run dd "${args[@]}" 2>"$errlog"; rc=$?
@@ -1395,6 +1807,22 @@ run_dd() {
 # behind, e.g. "No space left on device") always shows at the tail; the head
 # carries the partition table and the image signature; the middle catches a
 # mid-write stall. Reads 24 MB instead of 1.3 GB — seconds, not minutes.
+# flush_target_cache <dev> — empty the STICK's own write cache.
+#
+# `sync` only empties the HOST's buffers; whatever the controller is still
+# holding makes a compare read stale bytes and call a good stick corrupt.
+# run_dd writes with conv=fsync, but a verify that runs later — or against a
+# stick written by something else — cannot assume that, so both the write
+# path and the standalone --status --verify path flush first.
+flush_target_cache() {
+    local dev="$1"
+    if sudo_run blockdev --flushbufs "$dev" 2>/dev/null; then
+        ok "device write cache flushed ($dev)"
+    else
+        info "blockdev --flushbufs unavailable on $dev — relying on the flush that already ran"
+    fi
+}
+
 quick_verify() {
     local iso="$1" dev="$2" chunk=8388608 o name bad=0
     local total="$ISO_SIZE"
@@ -1448,7 +1876,14 @@ full_verify() {
             sleep 1
           done ) & vspin=$!
     fi
-    if sudo_run cmp -n "$ISO_SIZE" "$iso" "$dev" >/dev/null 2>&1; then rc=0; else rc=1; fi
+    # Keep what cmp says instead of throwing it away. "does not match" alone
+    # cannot tell a stick that LOST the write from one holding an older
+    # image — and the offset is what separates a fake-capacity drive (stops
+    # storing partway through) from a stale one (matches at the head, not the
+    # tail).
+    local cmpout=""
+    rc=0
+    cmpout=$(sudo_run cmp -n "$ISO_SIZE" "$iso" "$dev" 2>&1) || rc=$?
     if [[ -n "$vspin" ]]; then
         kill "$vspin" 2>/dev/null; wait "$vspin" 2>/dev/null || true
         printf '\r\033[K'
@@ -1460,6 +1895,14 @@ full_verify() {
     fi
     critf "disk_io_errors" "$dev does NOT match $(basename "$iso")" \
         "it is stale, truncated, or holds a different image — re-run bootablez to rewrite it"
+    local where first
+    where=$(printf '%s\n' "$cmpout" | head -2 | tr '\n' ' ')
+    first=$(printf '%s' "$cmpout" | sed -n 's/.*byte \([0-9][0-9]*\).*/\1/p' | head -1)
+    [[ -n "$where" ]] && printf "  ${C_DIM}%s${C_RESET}\n" "$where"
+    if [[ "$first" =~ ^[0-9]+$ ]] && (( first > 1 )); then
+        printf "  ${C_DIM}the first %s match, then they diverge — a stick that stops storing near that point is fake-capacity or failing${C_RESET}\n" \
+            "$(humansize $(( first - 1 )))"
+    fi
     return 1
 }
 
@@ -1565,6 +2008,17 @@ verify_write() {
     sync
     ok "buffers flushed to $TARGET"
 
+    # The write takes twenty minutes; sudo's ticket lasts five. Every
+    # sudo_run AFTER the write used to re-prompt, and a password prompt that
+    # lands inside a compare makes cmp FAIL — which reports a good stick as
+    # corrupt. Ask now, while there is a terminal to ask on.
+    if (( EUID != 0 )) && (( INTERACTIVE )); then
+        printf "  ${C_DIM}reading the stick back needs root — your password next${C_RESET}\n"
+        sudo -v || info "could not refresh sudo — the checks below will prompt again"
+    fi
+
+    flush_target_cache "$TARGET"
+
     if (( VERIFY_FULL )); then
         full_verify "$ISO" "$TARGET"
     elif (( VERIFY )); then
@@ -1573,7 +2027,24 @@ verify_write() {
         info "verification skipped — --verify checks head/middle/tail, --verify-full checks every byte"
     fi
 
+    # A byte-identical copy of a BAD image is still a bad stick. When what
+    # was written is a macOS installer, read the volume back and check the
+    # files the Mac will look for while holding Option. No-op for anything
+    # without an Apple HFS+ volume (ISOs, Linux distros, Windows sticks).
+    MACOS_CONTENT_OK=1
+    if declare -F macos_verify_stick >/dev/null 2>&1; then
+        macos_verify_stick "$TARGET" || MACOS_CONTENT_OK=0
+    fi
+
     safe_to_unplug
+
+    # SAFE TO UNPLUG means the stick can be pulled out without corrupting
+    # anything — it says nothing about whether it boots. Do not let the two
+    # be read as one verdict.
+    if (( MACOS_CONTENT_OK == 0 )); then
+        printf "  ${C_RED}${C_BOLD}the stick can be unplugged safely, but it is NOT a working installer${C_RESET}\n"
+        printf "  ${C_DIM}— see the checks above, then rebuild with --macos-build${C_RESET}\n"
+    fi
 }
 
 stats_section() {
@@ -1593,6 +2064,18 @@ stats_section() {
     table_row "bytes written" "$(humansize "$BYTES_WRITTEN")"
     table_row "duration" "$(fmt_dur "$WRITE_DURATION")  (${WRITE_DURATION}s)"
     table_row "average speed" "$(humansize "$avg")/s"
+    # did the real-world number hold? this line is what makes the next
+    # prediction worth trusting (or not)
+    if (( PREDICT_S > 0 && WRITE_DURATION > 0 && BYTES_WRITTEN > 0 )); then
+        local pdelta=$(( (WRITE_DURATION - PREDICT_S) * 100 / PREDICT_S )) pverdict
+        if (( pdelta > 3 )); then pverdict="$pdelta% slower than predicted"
+        elif (( pdelta < -3 )); then pverdict="$((-pdelta))% faster than predicted"
+        else pverdict="within 3% of the prediction"; fi
+        table_row "eta check" "$(fmt_dur "$PREDICT_S") predicted from $HIST_N past write(s) · $(fmt_dur "$WRITE_DURATION") actual · $pverdict"
+    fi
+    if (( BYTES_WRITTEN > 0 )); then
+        table_row "recorded" "${WRITE_HISTORY/#$HOME/~} — the next ETA starts from this write"
+    fi
     table_row "unmounted" "$UNMOUNTED filesystem(s)/swap"
     table_row "verified" "$verified_txt"
     [[ -n "$NORMALIZED_FROM" ]] && table_row "partition fix" "$norm"
@@ -1623,6 +2106,18 @@ report() {
             printf "\n  ${C_DIM}%d usable target(s): %s${C_RESET}\n" "${#CAND[@]}" "${CAND[*]:-none}"
             printf "  ${C_DIM}next: ./bootablez --iso /path/to/image.iso --device <one-of-above>${C_RESET}\n"
         fi
+        emit_verdict
+    fi
+
+    # --history: the recorded speeds. Handled here, next to --list, so it
+    # never reaches the image scan or the menu. It exits through emit_verdict
+    # like --list does, so the ETA basis has to be added HERE — the fields at
+    # the end of main are never reached from this path.
+    if (( HISTORY_ONLY )); then
+        write_history_report
+        add_json_field "hist_bps" "$PREDICT_BPS" 1
+        add_json_field "hist_writes" "$HIST_N" 1
+        add_json_field "status" "history"
         emit_verdict
     fi
 
@@ -1761,6 +2256,7 @@ run_byte_verify() {
     normalize_target
     check_target
     ensure_sudo
+    flush_target_cache "$TARGET"
 
     if (( VERIFY_FULL )); then
         full_verify "$ISO" "$TARGET"
@@ -1900,6 +2396,116 @@ do_menu_verify() {
     return 0
 }
 
+# do_menu_distro — menu action: fetch a Linux/Windows installer and write it
+do_menu_distro() {
+    local pick name i=1
+    printf "  ${C_BOLD}which installer?${C_RESET}\n"
+    for name in "${DISTRO_NAMES[@]}"; do
+        printf "    ${C_BOLD}%d${C_RESET}) %-12s ${C_DIM}%s${C_RESET}\n" "$i" "$name" "$(distro_label "$name")"
+        i=$((i+1))
+    done
+    printf "\n  ${C_DIM}number, or a name${C_RESET} [1-%d]: " "${#DISTRO_NAMES[@]}"
+    pick=""
+    IFS= read -r pick || pick=""
+    printf "\n"
+    [[ -n "$pick" ]] || return 0
+    if [[ "$pick" =~ ^[0-9]+$ ]]; then
+        (( pick >= 1 && pick <= ${#DISTRO_NAMES[@]} )) || { printf "  ${C_YELLOW}!${C_RESET} no such number\n"; return 0; }
+        name="${DISTRO_NAMES[$((pick-1))]}"
+    else
+        name="${pick,,}"
+        case "$name" in
+            mint) name="linuxmint" ;;
+            arch) name="archlinux" ;;
+            win11) name="windows11" ;;
+            win10) name="windows10" ;;
+        esac
+        local found=0 n
+        for n in "${DISTRO_NAMES[@]}"; do
+            [[ "$n" == "$name" ]] && { name="$n"; found=1; break; }
+        done
+        (( found )) || { printf "  ${C_YELLOW}!${C_RESET} no such distribution\n"; return 0; }
+    fi
+    printf "  ${C_DIM}fetching the %s image — it is checked against the published checksum${C_RESET}\n" "$name"
+    # if there is only one stick attached, check the image against it before
+    # downloading: an image that cannot fit is not worth the bandwidth
+    (( ${#CAND[@]} == 1 )) && DISTRO_TARGET_BYTES=$(lsblk -dn -b -o SIZE "${CAND[0]}" 2>/dev/null || echo 0)
+    DISTRO_ISO=$(distro_download "$name") || return 0
+    ISO="$DISTRO_ISO"
+    ISO_SIZE=$(stat -c %s -- "$ISO" 2>/dev/null || echo 0)
+    return 0
+}
+
+# do_menu_macos — menu action: fetch Apple's macOS installer and write it
+do_menu_macos() {
+    local pick ver size build i=1
+    printf "  ${C_DIM}reading Apple's catalog…${C_RESET}\n"
+    local versions
+    versions=$(macos_versions_best)
+    if [[ -z "$versions" ]]; then
+        printf "  ${C_YELLOW}!${C_RESET} could not reach Apple's catalog — try --macos-list\n"
+        return 0
+    fi
+    printf "  ${C_BOLD}which macOS?${C_RESET}\n"
+    while IFS=$'\t' read -r ver size build full; do
+        [[ -n "$ver" ]] || continue
+        printf "    ${C_BOLD}%d${C_RESET}) %-8s ${C_DIM}%s payload · build %s${C_RESET}\n" "$i" "$ver" "$(humansize "$size")" "$build"
+        i=$((i+1))
+    done <<< "$versions"
+    printf "\n  ${C_DIM}number${C_RESET} [1-%d]: " "$((i-1))"
+    pick=""
+    IFS= read -r pick || pick=""
+    printf "\n"
+    [[ "$pick" =~ ^[0-9]+$ ]] || { printf "  ${C_YELLOW}!${C_RESET} pick a number\n"; return 0; }
+    i=1
+    while IFS=$'\t' read -r ver size build full; do
+        [[ -n "$ver" ]] || continue
+        if (( i == pick )); then
+            printf "  ${C_DIM}fetching macOS %s (%s) — recovery system, payload and diagnostics${C_RESET}\n" "$ver" "$full"
+            MACOS_MEDIA_DIR=$(macos_download "$ver") || return 0
+            MACOS_IMG="$MACOS_MEDIA_DIR/macos-$ver.img"
+            info "assembling the bootable image (this takes a while — the HFS+ write is slow)"
+            macos_build "$MACOS_MEDIA_DIR" "$MACOS_IMG" "$ver" || {
+                printf "  ${C_YELLOW}!${C_RESET} could not assemble the image — see the message above\n"
+                return 0
+            }
+            ISO="$MACOS_IMG"
+            ISO_SIZE=$(stat -c %s -- "$ISO" 2>/dev/null || echo 0)
+            IMAGE_KIND="macos"
+            return 0
+        fi
+        i=$((i+1))
+    done <<< "$versions"
+    return 0
+}
+
+# do_menu_windows — menu action: build a Windows installer stick
+do_menu_windows() {
+    printf "  ${C_BOLD}what kind of Windows stick?${C_RESET}\n"
+    printf "    ${C_BOLD}1${C_RESET}) full installer  ${C_DIM}FAT32 with the payload split — needs an 8 GB+ stick${C_RESET}\n"
+    printf "    ${C_BOLD}2${C_RESET}) boot set only    ${C_DIM}about 600 MB — for a small stick; the install comes from the ISO elsewhere${C_RESET}\n"
+    printf "\n  Choice [1-2]: "
+    local pick=""
+    IFS= read -r pick || pick=""
+    printf "\n"
+    case "$pick" in
+        1) WINDOWS_USB=1 ;;
+        2) WINDOWS_BOOTS=1 ;;
+        *) printf "  ${C_YELLOW}!${C_RESET} pick 1 or 2\n"; return 0 ;;
+    esac
+    if (( ${#CAND[@]} == 0 )); then
+        printf "  ${C_YELLOW}!${C_RESET} no usable stick attached — plug one in, then pick 8 to rescan\n"
+        WINDOWS_USB=0; WINDOWS_BOOTS=0
+        return 0
+    elif (( ${#CAND[@]} == 1 )); then
+        TARGET="${CAND[0]}"
+        info "using the only stick attached: $TARGET"
+    else
+        pick_target || { WINDOWS_USB=0; WINDOWS_BOOTS=0; return 0; }
+    fi
+    return 0
+}
+
 # menu_loop — after the report, let the user choose instead of making them
 # remember flags. Returns when they pick "write" (the wizard continues
 # below); every other choice is handled here and loops back.
@@ -1912,11 +2518,14 @@ menu_loop() {
         else
             printf "    ${C_BOLD}1${C_RESET}) Write an image to a stick    ${C_DIM}(plug one in first)${C_RESET}\n"
         fi
-        printf "    ${C_BOLD}2${C_RESET}) Verify a stick byte-for-byte ${C_DIM}compare against an image, writes nothing${C_RESET}\n"
-        printf "    ${C_BOLD}3${C_RESET}) Show me the commands         ${C_DIM}print them so you can run them yourself${C_RESET}\n"
-        printf "    ${C_BOLD}4${C_RESET}) Look again                   ${C_DIM}rescan drives and images${C_RESET}\n"
-        printf "    ${C_BOLD}5${C_RESET}) Quit\n\n"
-        printf "  Choice [1-5]: "
+        printf "    ${C_BOLD}2${C_RESET}) Fetch a Linux/Windows installer ${C_DIM}download + verify, then write it${C_RESET}\n"
+        printf "    ${C_BOLD}3${C_RESET}) Fetch a macOS installer        ${C_DIM}Apple's catalog → bootable image → write it${C_RESET}\n"
+        printf "    ${C_BOLD}4${C_RESET}) Build a Windows installer stick ${C_DIM}full installer or boot-set only${C_RESET}\n"
+        printf "    ${C_BOLD}5${C_RESET}) Verify a stick byte-for-byte ${C_DIM}compare against an image, writes nothing${C_RESET}\n"
+        printf "    ${C_BOLD}6${C_RESET}) Show me the commands         ${C_DIM}print them so you can run them yourself${C_RESET}\n"
+        printf "    ${C_BOLD}7${C_RESET}) Look again                   ${C_DIM}rescan drives and images${C_RESET}\n"
+        printf "    ${C_BOLD}8${C_RESET}) Quit\n\n"
+        printf "  Choice [1-8]: "
         choice=""
         IFS= read -r choice || choice=""
         printf "\n"
@@ -1927,25 +2536,199 @@ menu_loop() {
                 if (( ${#CAND[@]} == 0 )); then
                     if (( USB_SEEN )); then
                         printf "  ${C_YELLOW}!${C_RESET} a USB disk is attached but not usable right now — see the USABLE column above\n"
-                        printf "  ${C_DIM}reads 0 B? unplug it and plug it back in, then pick 4 to rescan${C_RESET}\n"
+                        printf "  ${C_DIM}reads 0 B? unplug it and plug it back in, then pick 7 to rescan${C_RESET}\n"
                     else
-                        printf "  ${C_YELLOW}!${C_RESET} no usable stick attached — plug one in, then pick 4 to rescan\n"
+                        printf "  ${C_YELLOW}!${C_RESET} no usable stick attached — plug one in, then pick 7 to rescan\n"
                     fi
                 else
                     return 0
                 fi
                 ;;
-            2) do_menu_verify ;;
-            3) show_commands ;;
-            4) report ;;
-            5|q|Q|"")
+            2) do_menu_distro; [[ -n "$ISO" ]] && return 0 ;;
+            3) do_menu_macos;   [[ -n "$ISO" ]] && return 0 ;;
+            4) do_menu_windows
+               if (( WINDOWS_USB )) || (( WINDOWS_BOOTS )); then return 0; fi ;;
+            5) do_menu_verify ;;
+            6) show_commands ;;
+            7) report ;;
+            8|q|Q|"")
                 printf "  ${C_DIM}nothing was written — run bootablez again whenever you are ready${C_RESET}\n"
                 add_json_field "status" "status"
                 emit_verdict ;;
-            *) printf "  ${C_YELLOW}!${C_RESET} pick 1-5\n" ;;
+            *) printf "  ${C_YELLOW}!${C_RESET} pick 1-8\n" ;;
         esac
     done
 }
+
+# ---------- Windows boot set -----------------------------------------------
+# A Windows installer ISO does not fit on a small stick (Windows 10 is 5.2 GB,
+# Windows 11 is 7.7 GB) but the BOOT SET does — about 500 MB of firmware
+# files. With those, the machine boots into Windows Setup and the OS itself
+# comes from the target's own disk, a network share, or the internet.
+do_windows_boot_set() {
+    local iso="$1" target="$2" part
+    local mnt_iso=/mnt/bootablez-win-iso mnt_usb=/mnt/bootablez-win-usb
+    [[ -f "$iso" ]] || { warn "no such file: $iso"; return 1; }
+    command -v mkfs.vfat >/dev/null 2>&1 || { warn "needs mkfs.vfat (apt install dosfstools)"; return 1; }
+
+    echo "--- partitioning $target (MBR + FAT32)"
+    sudo_run wipefs -a "$target" >/dev/null 2>&1 || true
+    printf 'label: dos\nunit: sectors\n\nstart=2048, type=0xef, bootable\n' \
+        | sudo_run sfdisk --quiet "$target" || { warn "could not partition $target"; return 1; }
+    part=$(lsblk -nr -o NAME "$target" | sed -n '2p')
+    part="/dev/$part"
+    [[ -b "$part" ]] || { warn "could not find the new partition on $target"; return 1; }
+    echo "    partition: $part"
+
+    echo "--- formatting FAT32"
+    sudo_run mkfs.vfat -F 32 -n "WININST" "$part" || { warn "mkfs.vfat failed"; return 1; }
+
+    echo "--- reading the boot files out of the ISO"
+    sudo_run mkdir -p "$mnt_iso" "$mnt_usb" || return 1
+    sudo_run mount -o loop,ro "$iso" "$mnt_iso" || { warn "could not mount the ISO"; return 1; }
+    sudo_run mount "$part" "$mnt_usb" || { sudo_run umount "$mnt_iso"; warn "could not mount $part"; return 1; }
+
+    # the names on a Windows ISO come out in whatever case the filesystem
+    # carries — match them case-insensitively instead of guessing
+    local rel dest f
+    while IFS='|' read -r rel dest; do
+        [[ -n "$rel" ]] || continue
+        f=$(sudo_run find "$mnt_iso" -ipath "*/$rel" -print -quit 2>/dev/null | head -1)
+        [[ -n "$f" ]] || { printf "    ${C_DIM}(not found: %s)${C_RESET}\n" "$rel"; continue; }
+        sudo_run mkdir -p "$(dirname "$mnt_usb/$dest")" 2>/dev/null || true
+        if sudo_run cp -f "$f" "$mnt_usb/$dest"; then
+            printf "    ${C_GREEN}+${C_RESET} %s\n" "$dest"
+        fi
+    done <<'EOF'
+bootmgr|bootmgr
+boot/BCD|boot/BCD
+sources/boot.wim|sources/boot.wim
+sources/install.boot|sources/install.boot
+efi/boot/bootx64.efi|efi/boot/bootx64.efi
+efi/microsoft/boot/bootmgfw.efi|efi/microsoft/boot/bootmgfw.efi
+EOF
+
+    echo "--- syncing and releasing"
+    sudo_run sync
+    sudo_run umount "$mnt_usb"
+    sudo_run umount "$mnt_iso"
+    sudo_run rmdir "$mnt_iso" "$mnt_usb" 2>/dev/null || true
+    return 0
+}
+
+# ---------- Windows USB, the way a real Windows USB is built ---------------
+# The Windows installer ISOs have no El Torito boot record, so dd-ing one to
+# a stick gives a stick that will not boot. The only layout that works is
+# what Microsoft's Media Creation Tool builds: one FAT32 partition with the
+# ISO's contents copied in — bootmgr, boot/BCD, sources/boot.wim, the EFI
+# loader — and the payload (install.wim) split so it fits FAT32's 4 GB file
+# limit.
+do_windows_usb() {
+    local iso="$1" target="$2" part mnt_iso=/mnt/bootablez-wusb mnt_usb=/mnt/bootablez-wusb
+    [[ -f "$iso" ]] || { warn "no such file: $iso"; return 1; }
+    command -v mkfs.vfat >/dev/null 2>&1 || { warn "needs mkfs.vfat (apt install dosfstools)"; return 1; }
+    command -v wimlib-imagex >/dev/null 2>&1 || {
+        # Debian/Ubuntu package the wimlib tools as "wimtools"; wimlib is
+        # the upstream name (Fedora/Arch), so try both
+        info "installing the wimlib tools (they split install.wim so it fits FAT32)"
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y wimtools 2>/dev/null || apt-get install -y wimlib 2>/dev/null || {
+            warn "could not install the wimlib tools"
+            warn "  sudo apt install wimtools      (Debian/Ubuntu)"
+            warn "  sudo pacman -S wimlib          (Arch)"
+            warn "  sudo dnf install wimlib        (Fedora)"
+            return 1
+        }
+    }
+    command -v wimlib-imagex >/dev/null 2>&1 || { warn "wimlib-imagex is still missing"; return 1; }
+
+    echo "--- wiping $target and laying out one FAT32 partition"
+    sudo_run wipefs -a "$target" >/dev/null 2>&1 || true
+    printf 'label: dos\nunit: sectors\n\nstart=2048, type=0x0c, bootable\n' | sudo_run sfdisk --quiet "$target" || { warn "sfdisk failed"; return 1; }
+    part=$(lsblk -nr -o NAME "$target" | sed -n '2p')
+    part="/dev/$part"
+    [[ -b "$part" ]] || { warn "no partition appeared on $target"; return 1; }
+    echo "    partition: $part"
+    sudo_run mkfs.vfat -F 32 -n "WINUSB" "$part" || { warn "mkfs.vfat failed"; return 1; }
+
+    # The payload is 4.59 GB — over FAT32's 4 GB file limit — so it cannot be
+    # extracted straight onto the stick. Extract to the local disk, split it
+    # there, then copy the (now small) pieces onto the FAT32 volume.
+    # a previous failed run can leave the ISO mounted at this path, and a
+    # mount point that is already taken fails the build before it starts
+    sudo_run umount "$mnt_usb" 2>/dev/null || true
+    sudo_run umount "$mnt_iso" 2>/dev/null || true
+    sudo_run mkdir -p "$mnt_usb" || { warn "cannot create the mount point"; return 1; }
+    sudo_run mount "$part" "$mnt_usb" || { warn "could not mount $part"; return 1; }
+    local work="$ISO.windows-usb-work"
+    rm -rf "$work"
+    mkdir -p "$work" || { warn "cannot create a work directory next to the ISO"; return 1; }
+    local sz7
+    sz7=$(command -v 7zzs || command -v 7z || true)
+    if [[ -z "$sz7" ]]; then
+        info "installing 7zip"
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y 7zip 2>/dev/null || apt-get install -y p7zip-full 2>/dev/null || true
+        sz7=$(command -v 7zzs || command -v 7z || true)
+    fi
+    [[ -n "$sz7" ]] || { warn "no 7-Zip available (apt install 7zip)"; return 1; }
+
+    echo "--- extracting the ISO (a few minutes)"
+    if ! "$sz7" x -y -o"$work" "$iso" >/dev/null 2>&1; then
+        warn "7-Zip could not extract the ISO"
+        rm -rf "$work"
+        return 1
+    fi
+    local wim="$work/sources/install.wim"
+    [[ -f "$wim" ]] || { warn "sources/install.wim is missing after the extraction"; return 1; }
+
+    echo "--- splitting install.wim so it fits FAT32"
+    if ! sudo_run wimlib-imagex split "$wim" "$work/sources/install.swm" 4000; then
+        warn "wimlib could not split the payload"
+        rm -rf "$work"
+        return 1
+    fi
+    sudo_run rm -f "$wim"
+    # wimlib names the parts however it likes; Windows Setup only accepts
+    # install.swm, install2.swm, install3.swm ... so rename them in order
+    local n=2 p first=1
+    local -a parts=()
+    mapfile -t parts < <(sudo_run find "$work/sources" -maxdepth 1 -name 'install*.swm' -printf '%T@ %p\n' 2>/dev/null | sort -n | cut -d' ' -f2)
+    for p in "${parts[@]}"; do
+        [[ -f "$p" ]] || continue
+        if (( first )); then
+            [[ "$(basename "$p")" == "install.swm" ]] || sudo_run mv "$p" "$work/sources/install.swm"
+            first=0
+        else
+            sudo_run mv "$p" "$work/sources/install${n}.swm" 2>/dev/null && n=$((n+1))
+        fi
+    done
+
+    echo "--- copying the installer files onto the stick"
+    sudo_run cp -rT --no-preserve=xattr,ownership "$work/." "$mnt_usb/" || {
+        warn "the copy onto the stick failed"
+        rm -rf "$work"
+        return 1
+    }
+    sudo_run df -h "$mnt_usb" >&2 || true
+    sudo_run ls -la "$mnt_usb/sources/" 2>/dev/null | head -6 >&2 || true
+    rm -rf "$work"
+
+    echo "--- syncing and releasing"
+    sudo_run sync
+    sudo_run umount "$mnt_usb"
+    sudo_run umount "$mnt_iso"
+    sudo_run rmdir "$mnt_iso" "$mnt_usb" 2>/dev/null || true
+    return 0
+}
+
+# ---------- Windows USB, the way a real Windows USB is built ---------------
+# The Windows installer ISOs have no El Torito boot record, so dd-ing one to
+# a stick gives a stick that will not boot. The only layout that works is
+# what Microsoft's Media Creation Tool builds: one FAT32 partition with the
+# ISO's contents copied in — bootmgr, boot/BCD, sources/boot.wim, the EFI
+# loader — and the payload (install.wim) split so it fits FAT32's 4 GB file
+# limit.
 
 # ============================================================================
 # main
@@ -1980,7 +2763,17 @@ fi
 # A bare `bootablez` is a report first: then it asks what you want to do,
 # rather than expecting you to remember flags. Every choice except "write"
 # is handled inside menu_loop; picking 1 returns here so the wizard runs.
-if [[ -z "$ISO" && -z "$TARGET" ]]; then
+#
+# Only a run that asked for NOTHING specific is a bare run. Flags such as
+# --macos-list, --macos-build, --distro-list or --windows-usb deliberately
+# set no image and no target — exactly like a bare run does — so without
+# this guard the menu swallowed them and emit_verdict exited before their
+# own code was ever reached (the macOS route was unreachable from a flag).
+if [[ -z "$ISO" && -z "$TARGET" ]] \
+   && (( ! MACOS_LIST && ! MACOS_DOWNLOAD && ! MACOS_BUILD && ! VERIFY_MACOS && ! DIAGNOSE )) \
+   && [[ -z "$DISTRO" ]] \
+   && (( ! DISTRO_LIST && ! WINDOWS_USB && ! WINDOWS_BOOTS )) \
+   && (( ! HISTORY_ONLY )); then
     if (( ! INTERACTIVE )) || (( JSON_OUT == 1 )); then
         # nothing was asked for and there is no terminal to ask in: the
         # report above is the answer
@@ -1989,6 +2782,218 @@ if [[ -z "$ISO" && -z "$TARGET" ]]; then
     fi
     menu_loop
 fi
+
+# ---------- distribution ISOs -----------------------------------------------
+# A bootable stick should not start with "go and download an ISO first".
+# --distro fetches the distribution's own current image and checks it against
+# the checksum the distribution publishes, so nothing unverified is ever
+# written to a stick.
+if [[ -n "$DISTRO" || "$DISTRO_LIST" == "1" ]]; then
+    declare -F distro_download >/dev/null 2>&1 \
+        || usage_abort "this build has no distribution support (lib/distros.sh is missing)"
+
+    if [[ "$DISTRO_LIST" == "1" ]]; then
+        section "LINUX INSTALLER IMAGES"
+        distro_list
+        add_json_field "status" "distro-list"
+        emit_verdict
+    fi
+
+    case "$DISTRO" in
+        ubuntu|debian|archlinux|fedora|linuxmint|mint|windows11|windows10) ;;
+        *) usage_abort "unknown distribution: $DISTRO  (try --distro-list)" ;;
+    esac
+    section "DISTRO · $DISTRO"
+    # if we already know the stick, check the image against it BEFORE the
+    # download: five gigabytes of an image that cannot fit is wasted
+    if [[ -n "$TARGET" ]] && [[ -b "$TARGET" ]]; then
+        DISTRO_TARGET_BYTES=$(lsblk -dn -b -o SIZE "$TARGET" 2>/dev/null || echo 0)
+        DISTRO_TARGET_DEVICE="$TARGET"
+    elif (( ${#CAND[@]} == 1 )); then
+        DISTRO_TARGET_BYTES=$(lsblk -dn -b -o SIZE "${CAND[0]}" 2>/dev/null || echo 0)
+        DISTRO_TARGET_DEVICE="${CAND[0]}"
+    fi
+    DISTRO_ISO=$(distro_download "$DISTRO") || usage_abort "could not fetch the $DISTRO installer"
+    ISO="$DISTRO_ISO"
+    ISO_SIZE=$(stat -c %s -- "$ISO" 2>/dev/null || echo 0)
+    IMAGE_KIND="iso"
+    ok "$DISTRO image ready: $ISO ($(humansize "$ISO_SIZE"))"
+    if [[ -z "$TARGET" ]]; then
+        printf "  ${C_DIM}write it to a stick like any other image:${C_RESET}\n"
+        printf "  ${C_BOLD}./bootablez --distro %s --device /dev/sdX --yes --verify${C_RESET}\n" "$DISTRO"
+        add_json_field "status" "distro-image"
+        emit_verdict
+    fi
+fi
+
+# ---------- Windows boot set -----------------------------------------------
+# A Windows installer ISO does not fit on a small stick (Windows 10 is 5.2 GB,
+# Windows 11 is 7.7 GB) but the BOOT SET does — about 600 MB of firmware
+# files. With those on the stick the machine boots into Windows Setup, and
+# the OS itself comes from the target's own disk, a network share, or the
+# internet.
+if (( WINDOWS_BOOTS )); then
+    [[ -n "$WINDOWS_BOOTS_ISO" ]] || usage_abort "--windows-boots needs the ISO: --windows-boots /path/to/Windows.iso"
+    [[ -n "$TARGET" ]] || usage_abort "--windows-boots needs a target: --device /dev/sdX"
+    # a directory is fine: take the only .iso in it
+    if [[ -d "$WINDOWS_BOOTS_ISO" ]]; then
+        WBOOTS_FOUND=$(find "$WINDOWS_BOOTS_ISO" -maxdepth 2 -iname '*.iso' -print -quit 2>/dev/null)
+        [[ -n "$WBOOTS_FOUND" ]] && WINDOWS_BOOTS_ISO="$WBOOTS_FOUND"
+    fi
+    section "WINDOWS BOOT SET"
+    normalize_target
+    # the safety rails run against the BOOT SET's size, not the whole ISO's:
+    # a target smaller than the ISO is the whole point here
+    ISO="$WINDOWS_BOOTS_ISO"
+    ISO_SIZE=629145600
+    check_target
+    if (( DRY_RUN )); then
+        info "dry run — nothing was written. It would:"
+        printf "    ${C_DIM}partition %s (MBR + one FAT32 partition)${C_RESET}\n" "$TARGET"
+        printf "    ${C_DIM}mount %s read-only and copy the boot set out of it${C_RESET}\n" "$WINDOWS_BOOTS_ISO"
+        printf "    ${C_DIM}bootmgr, boot/BCD, sources/boot.wim, sources/install.boot, efi/boot/bootx64.efi${C_RESET}\n"
+        add_json_field "status" "dry-run"
+        emit_verdict
+    fi
+    confirm_target
+    ensure_sudo
+    unmount_target
+    if do_windows_boot_set "$WINDOWS_BOOTS_ISO" "$TARGET"; then
+        ok "the Windows boot set is on $TARGET"
+        printf "\n"
+        declare -F windows_boot_help >/dev/null 2>&1 && windows_boot_help
+        printf "\n  ${C_DIM}the OS itself comes from the ISO on the TARGET machine's disk,${C_RESET}\n"
+        printf "  ${C_DIM}a network share, or the internet — the stick only starts Setup.${C_RESET}\n"
+        printf "\n  ${C_DIM}verify the ISO you download on that machine against the published hash:${C_RESET}\n"
+        printf "    ${C_DIM}ef7312733a9f5d7d51cfa04ac497671995674ca5e1058d5164d6028f0938d668${C_RESET}\n"
+    else
+        printf "\n  ${C_RED}✗${C_RESET} the boot set could not be written\n"
+    fi
+    add_json_field "status" "windows-boot-set"
+    emit_verdict
+fi
+
+# ---------- Windows USB (the real layout) -----------------------------------
+# The Windows installer ISOs have no El Torito boot record, so dd-ing one to
+# a stick gives a stick that will not boot. The layout that does work is the
+# one Microsoft's Media Creation Tool builds: one FAT32 partition with the
+# ISO's contents in it, and install.wim SPLIT so it fits FAT32's 4 GB file
+# limit (install.swm, install2.swm …).
+if (( WINDOWS_USB )); then
+    [[ -n "$TARGET" ]] || usage_abort "--windows-usb needs a target: --device /dev/sdX"
+    if [[ -z "$WINDOWS_USB_ISO" ]]; then
+        # no ISO named: use the cached one from --distro windows10
+        WINDOWS_USB_ISO=$(find "${BOOTABLEZ_ISO_DIR:-$HOME/.cache/bootablez/iso}/windows10" -maxdepth 1 -iname '*.iso' -print -quit 2>/dev/null)
+        [[ -n "$WINDOWS_USB_ISO" ]] && info "using the cached ISO: $(basename "$WINDOWS_USB_ISO")"
+    fi
+    [[ -n "$WINDOWS_USB_ISO" ]] || usage_abort "--windows-usb needs the ISO: --windows-usb /path/to/Windows.iso"
+    if [[ -d "$WINDOWS_USB_ISO" ]]; then
+        WUSB_FOUND=$(find "$WINDOWS_USB_ISO" -maxdepth 2 -iname '*.iso' -print -quit 2>/dev/null)
+        [[ -n "$WUSB_FOUND" ]] && WINDOWS_USB_ISO="$WUSB_FOUND"
+    fi
+    section "WINDOWS USB"
+    normalize_target
+    ISO="$WINDOWS_USB_ISO"
+    ISO_SIZE=$(stat -c %s -- "$ISO" 2>/dev/null || echo 0)
+    check_target
+    if (( DRY_RUN )); then
+        info "dry run — nothing was written. It would:"
+        printf "    ${C_DIM}wipe %s and lay out one FAT32 partition${C_RESET}\n" "$TARGET"
+        printf "    ${C_DIM}mount the ISO and copy its contents in${C_RESET}\n"
+        printf "    ${C_DIM}split install.wim into install.swm, install2.swm …${C_RESET}\n"
+        add_json_field "status" "dry-run"
+        emit_verdict
+    fi
+    confirm_target
+    ensure_sudo
+    # sfdisk refuses to repartition a disk that still has something mounted on
+    # it — the normal write path unmounts first, and so must this one
+    unmount_target
+    if do_windows_usb "$WINDOWS_USB_ISO" "$TARGET"; then
+        ok "the Windows USB is on $TARGET"
+        printf "\n"
+        declare -F windows_boot_help >/dev/null 2>&1 && windows_boot_help
+        printf "\n  ${C_DIM}Windows 10 22H2 is the newest version most pre-2018 hardware supports;${C_RESET}\n"
+        printf "  ${C_DIM}Windows 11 from 24H2 on wants TPM 2.0 and Secure Boot.${C_RESET}\n"
+    else
+        printf "\n  ${C_RED}✗${C_RESET} the Windows USB could not be built\n"
+    fi
+    add_json_field "status" "windows-usb"
+    emit_verdict
+fi
+
+# ---------- macOS installer media -------------------------------------------
+# Apple's installers are not ISO files. A .dmg is a UDIF container wrapping a
+# disk image — writing one straight to a stick gives a stick that will not
+# boot, because the payload inside is compressed. And the FULL offline
+# installer needs the OS payload inside the HFS+ volume, which no dd can do.
+# These flags handle both, using Apple's own catalog as the source of truth.
+if (( MACOS_LIST || MACOS_DOWNLOAD || MACOS_BUILD || VERIFY_MACOS || DIAGNOSE )); then
+    declare -F macos_list >/dev/null 2>&1 \
+        || usage_abort "this build has no macOS support (lib/macos.sh is missing)"
+
+    # --verify-macos: is there actually an INSTALLER on this stick? The
+    # volume is mounted read-only and the app, its payload and boot.efi are
+    # checked — the things the Mac goes looking for while you hold Option.
+    # --diagnose: the whole loop we used to do by hand — is the image built,
+    # blessed and journaled, did the last write cover it, is the stick
+    # reading 0 B (the previous run ejected it), do the bytes match — ending
+    # in the ONE command to run next, or in "nothing to do, boot it".
+    if (( DIAGNOSE )); then
+        macos_diagnose "$TARGET"
+        emit_verdict
+    elif (( VERIFY_MACOS )); then
+        [[ -n "$TARGET" ]] || usage_abort "--verify-macos needs a device: --verify-macos --device /dev/sdX"
+        section "MACOS INSTALLER · VERIFY CONTENTS"
+        normalize_target
+        ensure_sudo
+        if macos_verify_stick "$TARGET"; then
+            add_json_field "status" "macos-installer-ok"
+        else
+            add_json_field "status" "macos-installer-bad"
+        fi
+        emit_verdict
+    elif (( MACOS_BUILD )); then
+        [[ -n "$MACOS_VER" ]] || usage_abort "--macos-build needs a version: --macos-build 10.13"
+        section "MACOS · $MACOS_VER"
+        MACOS_MEDIA_DIR=$(macos_download "$MACOS_VER") || usage_abort "could not fetch the macOS $MACOS_VER media"
+        MACOS_IMG="$MACOS_MEDIA_DIR/macos-$MACOS_VER.img"
+        info "assembling a bootable macOS $MACOS_VER image (recovery system + payload in one HFS+ volume)"
+        macos_build "$MACOS_MEDIA_DIR" "$MACOS_IMG" "$MACOS_VER" \
+            || usage_abort "could not assemble the macOS image"
+        ISO="$MACOS_IMG"
+        ISO_SIZE=$(stat -c %s -- "$ISO" 2>/dev/null || echo 0)
+        IMAGE_KIND="macos"
+        ok "macOS $MACOS_VER image ready: $ISO ($(humansize "$ISO_SIZE"))"
+        printf "  ${C_DIM}write it to a stick like any other image:${C_RESET}\n"
+        printf "  ${C_BOLD}./bootablez --iso %s --device /dev/sdX --yes --verify${C_RESET}\n" "$ISO"
+        if [[ -z "$TARGET" ]]; then
+            add_json_field "status" "macos-image"
+            emit_verdict
+        fi
+    elif (( MACOS_DOWNLOAD )); then
+        [[ -n "$MACOS_VER" ]] || usage_abort "--macos-download needs a version: --macos-download 10.13"
+        section "MACOS · $MACOS_VER"
+        MACOS_MEDIA_DIR=$(macos_download "$MACOS_VER") || usage_abort "could not fetch the macOS $MACOS_VER media"
+        ok "macOS $MACOS_VER media in $MACOS_MEDIA_DIR"
+        add_json_field "status" "macos-downloaded"
+        emit_verdict
+    else
+        section "MACOS INSTALLER MEDIA"
+        macos_list
+        add_json_field "status" "macos-list"
+        emit_verdict
+    fi
+fi
+
+# a bare run says so too, so the macOS route is discoverable without flags
+if [[ -z "$ISO" && -z "$TARGET" ]] && declare -F macos_brief >/dev/null 2>&1; then
+    macos_brief
+fi
+if [[ -z "$ISO" && -z "$TARGET" && -z "$DISTRO" ]] && declare -F distro_brief >/dev/null 2>&1; then
+    distro_brief
+fi
+
 
 # ---------- STEP 1: the image ---------------------------------------------
 section "STEP 1 · CHOOSE THE IMAGE"
@@ -2002,6 +3007,8 @@ else
 fi
 if (( ISO9660 )); then
     ok "image: ${C_BOLD}$(basename "$ISO")${C_RESET} — $(humansize "$ISO_SIZE")${ISO_LABEL:+ · label \"$ISO_LABEL\"}"
+elif [[ "$IMAGE_KIND" == "macos" ]]; then
+    ok "image: ${C_BOLD}$(basename "$ISO")${C_RESET} — $(humansize "$ISO_SIZE")  ${C_CYAN}macOS installer${C_RESET}${IMAGE_SOURCE:+ · unwrapped from $(basename "$IMAGE_SOURCE")}"
 else
     info "image: $(basename "$ISO") — $(humansize "$ISO_SIZE")"
 fi
@@ -2046,6 +3053,9 @@ else
     printf "\n  ${C_RED}${C_BOLD}WRITE FAILED${C_RESET} — $TARGET is not a usable bootable stick right now.\n"
 fi
 
+# every finished write is a real-world measurement — keep it for the next ETA
+(( BYTES_WRITTEN > 0 )) && write_history_record
+
 stats_section
 
 section "RECOMMENDATIONS"
@@ -2068,6 +3078,8 @@ fi
 add_json_field "bytes_written" "$BYTES_WRITTEN" 1
 add_json_field "duration_s" "$WRITE_DURATION" 1
 add_json_field "avg_bps" "$AVG_BPS" 1
+add_json_field "hist_bps" "$PREDICT_BPS" 1
+add_json_field "hist_predicted_s" "$PREDICT_S" 1
 add_json_field "verified" "$([[ $VERIFIED -eq 1 ]] && echo true || echo false)" 1
 add_json_field "unmounted" "$UNMOUNTED" 1
 if (( DRY_RUN )); then
