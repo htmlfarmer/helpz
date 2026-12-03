@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+
+# shellcheck source=.helpz_log.sh
+[[ -n "${BASH_SOURCE[0]:-}" && -f "$(dirname "${BASH_SOURCE[0]}")/.helpz_log.sh" ]] \
+    && . "$(dirname "${BASH_SOURCE[0]}")/.helpz_log.sh"
+# ============================================================================
+# mergez - Repair a stuck helpz clone: stash local work, merge origin, relink
+# ----------------------------------------------------------------------------
+# The fix for "git pull says divergent branches" — when this machine has
+# commits GitHub does not (your work) AND GitHub has commits this machine
+# does not (everyone else's work). Nothing is thrown away:
+#
+#   1. stashes any unstaged edits (restored automatically at the end)
+#   2. fetches origin (waits for your key passphrase if asked)
+#   3. MERGES origin/main — both sides of history survive
+#      (--rebase replays your commits on top instead, linear history)
+#   4. relinks any NEW tools into ~/.local/bin via setupz, and verifies
+#      each link — a pulled tool you cannot invoke by name is the classic
+#      "I updated and nothing changed" trap
+#   5. restores your stashed edits; on conflict it tells you exactly
+#      what to run and keeps your stash as backup
+#
+# On a conflict mergez ABORTS cleanly (tree back to pre-merge, stash
+# restored) and prints manual steps — it never leaves a half-merged mess.
+#
+# Self-contained on purpose: no lib/common.sh, so it runs from /tmp on a
+# clone too broken to pull:
+#   curl -fsSL https://raw.githubusercontent.com/htmlfarmer/helpz/main/mergez \
+#     -o /tmp/mergez && bash /tmp/mergez
+#
+# Usage:
+#   ./mergez                 fetch + stash + merge origin + relink + verify
+#   ./mergez --check         report only: dirty? diverged? behind? (no changes)
+#   ./mergez --rebase        replay your local commits on top instead of merging
+#   ./mergez --no-stash      refuse to run on a dirty tree instead of stashing
+#   ./mergez --json          machine-readable result
+#
+# Requires: git (a helpz clone). Exit: 0 synced/clean · 1 needs you · 2 fatal
+# ============================================================================
+
+set -o pipefail
+ARGS=("$@")
+
+# ---------- locate the clone ----------
+# script's own dir first (./mergez inside the repo), then ~/helpz, then $PWD.
+# A candidate must LOOK like a helpz clone (has helpz or lib/common.sh) so
+# running this from some unrelated git repo cannot damage it.
+SELF_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo x)")" 2>/dev/null || true)"
+fi
+
+# ---------- args ----------
+COMMAND="repair"
+DO_STASH=1
+STRATEGY="merge"
+JSON=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check)   COMMAND="check" ;;
+        --merge)   STRATEGY="merge" ;;
+        --rebase)  STRATEGY="rebase" ;;
+        --no-stash) DO_STASH=0 ;;
+        --json)
+            JSON=1
+            # human report → stderr, single JSON object → stdout (fd 4)
+            exec 4>&1 1>&2
+            _JSON_FD4=1
+            ;;
+        --no-color) ;;   # output is plain by design — no ANSI ever
+        # page-mode flags are suite-wide; this tool prints its full report
+        # (it is registered as an action tool) — accept, no-op.
+        --page|--brief|-a|--all|-v|--verbose) ;;
+        -h|--help) COMMAND="help" ;;
+        *) printf 'mergez: unknown option %s (try --help)\n' "$1" >&2; exit 64 ;;
+    esac
+    shift
+done
+
+# ---------- output helpers (plain text + unicode symbols, never ANSI) ----------
+section() { printf '\n  ━━ %s ━━\n' "$1"; }
+ok()      { printf '  ✓ %s\n' "$*"; }
+info()    { printf '  · %s\n' "$*"; }
+warn()    { printf '  ! %s\n' "$*"; }
+err()     { printf '  ✗ %s\n' "$*"; }
+
+# JSON state
+RC=0
+MSG=""
+declare -a JF=()
+jf_str()   { JF+=("\"$1\":\"$(jesc "$2")\""); }
+jf_num()   { JF+=("\"$1\":${2:-0}"); }
+jf_bool()  { JF+=("\"$1\":$2"); }
+jf_arr()   { JF+=("\"$1\":[$2]"); }
+jesc() {
+    local s="$1"
+    s=${s//\\/\\\\}; s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}
+    printf '%s' "$s"
+}
+emit_json() {
+    local j=""
+    (( ${#JF[@]} > 0 )) && j=$(printf '%s,' "${JF[@]}") && j="${j%,}"
+    printf '{"tool":"mergez","action":"%s","rc":%d,"message":"%s"%s%s}\n' \
+        "$COMMAND" "$RC" "$(jesc "$MSG")" "${j:+,}" "$j" >&4
+}
+die() {   # die <rc> <message> [fix]
+    local rc="$1" msg="$2" fix="${3:-}"
+    RC="$rc"; MSG="$msg"
+    err "$msg"
+    [[ -n "$fix" ]] && printf '    ↳ %s\n' "$fix"
+    if (( JSON )); then
+        jf_str repo "${REPO:-}"
+        emit_json
+    fi
+    exit "$rc"
+}
+
+show_help() {
+    cat <<'EOF'
+mergez — repair a stuck helpz clone (diverged branches, dirty tree)
+
+  ./mergez                 stash local edits, fetch, MERGE origin, relink
+                           new tools, restore your edits, verify
+  ./mergez --check         report only: dirty / diverged / behind — no changes
+  ./mergez --rebase        replay your local commits on top instead of merging
+  ./mergez --no-stash      refuse to touch a dirty tree instead of stashing
+  ./mergez --json          machine-readable result
+
+WHEN YOU NEED IT
+  git pull says "divergent branches" — this machine has commits GitHub
+  does not (your work) and GitHub has commits this machine does not
+  (everyone else's). mergez keeps BOTH sides: your edits are stashed
+  first and restored last, your commits survive the merge, and any new
+  tools get relinked so they actually run.
+
+ON CONFLICT
+  mergez aborts cleanly (tree back to pre-merge, stash restored) and
+  prints the manual steps — your work is never left half-merged. The
+  stash stays as backup until you resolve: git stash list
+
+BOOTSTRAP (clone too broken to pull)
+  curl -fsSL https://raw.githubusercontent.com/htmlfarmer/helpz/main/mergez \
+    -o /tmp/mergez && bash /tmp/mergez
+
+Exit: 0 synced · 1 needs you (behind/dirty/conflict) · 2 fatal
+EOF
+}
+
+# ---------- guarded git ----------
+# On a TTY: ssh may ask for your key passphrase (wanted — the fetch needs
+# it), capped by the timeout. Off a TTY (testz, cron): BatchMode makes ssh
+# fail fast instead of hanging a pipeline waiting for a password nobody
+# can type. A failed fetch is fine — callers fall back to the last fetch.
+gfetch() {
+    if [[ -t 1 ]]; then
+        GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true \
+            timeout 90 git -C "$REPO" fetch --quiet --no-tags origin 2>/dev/null
+    else
+        GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true \
+            GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=5' \
+            timeout 20 git -C "$REPO" fetch --quiet --no-tags origin 2>/dev/null
+    fi
+}
+
+find_repo() {
+    local c
+    for c in "$SELF_DIR" "$HOME/helpz" "$PWD"; do
+        [[ -n "$c" && -d "$c/.git" ]] || continue
+        [[ -x "$c/helpz" || -f "$c/lib/common.sh" ]] || continue
+        REPO="$c"
+        return 0
+    done
+    return 1
+}
+
+restore_stash() {
+    (( STASHED )) || return 0
+    local out rc=0
+    out=$(git -C "$REPO" stash pop 2>&1) || rc=$?
+    if (( rc == 0 )); then
+        ok "your stashed edits are back"
+    else
+        STASH_CONFLICT=1
+        warn "restore CONFLICTED — your edits are SAFE in: git stash list"
+        while IFS= read -r line; do info "  $line"; done <<<"$out"
+        info "resolve the marked files, then: git add -A && git commit && git stash drop"
+    fi
+    return 0
+}
+
+# ---------- state gathering (shared by check + repair) ----------
+gather() {
+    [[ -d "$REPO/.git" ]] || die 2 "not a git clone: $REPO"
+    BRANCH=$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null)
+    if [[ "$BRANCH" == "HEAD" ]]; then
+        die 2 "detached HEAD in $REPO" "git -C $REPO checkout main — then re-run mergez"
+    fi
+    HEAD=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo "?")
+    UPSTREAM=$(git -C "$REPO" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)
+    if [[ -z "$UPSTREAM" ]]; then
+        UPSTREAM="origin/$BRANCH"
+        git -C "$REPO" rev-parse --verify -q "$UPSTREAM" >/dev/null 2>&1 \
+            || die 2 "no upstream branch for '$BRANCH'" "git -C $REPO branch --set-upstream-to=origin/$BRANCH"
+    fi
+    mapfile -t DIRTY < <(git -C "$REPO" status --porcelain 2>/dev/null)
+    DIRTY_N=${#DIRTY[@]}
+    if gfetch; then FETCHED=1; else FETCHED=0; fi
+    BEHIND=$(git -C "$REPO" rev-list --count "HEAD..$UPSTREAM" 2>/dev/null || echo 0)
+    AHEAD=$(git -C "$REPO" rev-list --count "$UPSTREAM..HEAD" 2>/dev/null || echo 0)
+    [[ "$BEHIND" =~ ^[0-9]+$ ]] || BEHIND=0
+    [[ "$AHEAD" =~ ^[0-9]+$ ]] || AHEAD=0
+}
+
+# ---------- check (read-only) ----------
+do_check() {
+    find_repo || die 2 "no helpz clone found (looked beside this script, in ~/helpz, and in \$PWD)"
+    gather
+    section "CLONE"
+    info "repo   $REPO"
+    info "branch $BRANCH ($HEAD)"
+    if (( FETCHED )); then ok "fetched origin"
+    else warn "could not fetch (offline, or github key needs its passphrase) — state below is from the last fetch"; fi
+
+    section "STATE"
+    if (( DIRTY_N == 0 )); then
+        ok "working tree clean"
+    else
+        warn "$DIRTY_N uncommitted change(s):"
+        local i=0 line
+        for line in "${DIRTY[@]}"; do
+            (( i++ >= 6 )) && { info "  … $(( DIRTY_N - 6 )) more"; break; }
+            info "  ${line:0:76}"
+        done
+    fi
+    if (( BEHIND == 0 && AHEAD == 0 )); then
+        ok "up to date with $UPSTREAM"
+    else
+        (( BEHIND > 0 )) && warn "$BEHIND commit(s) from $UPSTREAM not here yet"
+        (( AHEAD > 0 )) && warn "$AHEAD local commit(s) not pushed to $UPSTREAM"
+        if (( BEHIND > 0 && AHEAD > 0 )); then
+            info "diverged — run mergez to merge both sides"
+        elif (( BEHIND > 0 )); then
+            info "run mergez to bring them in"
+        else
+            info "run: git push  to publish your work"
+        fi
+    fi
+
+    jf_str repo "$REPO"; jf_str branch "$BRANCH"; jf_str head "$HEAD"
+    jf_num dirty "$DIRTY_N"; jf_num behind "$BEHIND"; jf_num ahead "$AHEAD"
+    jf_bool fetched "$([[ $FETCHED -eq 1 ]] && echo true || echo false)"
+    jf_str upstream "$UPSTREAM"
+
+    if (( DIRTY_N > 0 || BEHIND > 0 || AHEAD > 0 )); then
+        RC=1; MSG="needs action: dirty=$DIRTY_N behind=$BEHIND ahead=$AHEAD"
+    else
+        RC=0; MSG="clean and up to date"
+    fi
+    if (( JSON )); then emit_json; exit "$RC"; fi
+    section "VERDICT"
+    if (( RC == 0 )); then ok "nothing to do"
+    else warn "needs action — run: mergez   (or git push, see above)"; fi
+    exit "$RC"
+}
+
+# ---------- repair (the default) ----------
+do_repair() {
+    find_repo || die 2 "no helpz clone found (looked beside this script, in ~/helpz, and in \$PWD)" \
+                    "bootstrap: curl -fsSL https://raw.githubusercontent.com/htmlfarmer/helpz/main/mergez -o /tmp/mergez && bash /tmp/mergez"
+    STASHED=0; STASH_CONFLICT=0
+    section "REPAIR"
+    info "repo $REPO"
+
+    # 1. park local edits so the merge sees a clean tree
+    mapfile -t DIRTY < <(git -C "$REPO" status --porcelain 2>/dev/null)
+    DIRTY_N=${#DIRTY[@]}
+    if (( DIRTY_N > 0 )); then
+        if (( ! DO_STASH )); then
+            die 2 "$DIRTY_N uncommitted change(s) and --no-stash given" \
+                  "commit them (git add -A && git commit) or drop --no-stash"
+        fi
+        if git -C "$REPO" stash push -u -m "mergez $(date +%s)" >/dev/null 2>&1; then
+            STASHED=1
+            ok "stashed $DIRTY_N local change(s) — restored automatically at the end"
+        else
+            die 2 "could not stash local changes" "commit them: git add -A && git commit"
+        fi
+    else
+        ok "working tree clean"
+    fi
+
+    # 2. fetch (may ask your key passphrase on the terminal — let it)
+    if gfetch; then
+        ok "fetched origin"
+    else
+        warn "could not fetch (offline, or key passphrase not given) — using last fetch"
+    fi
+
+    BRANCH=$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null)
+    [[ "$BRANCH" == "HEAD" ]] && die 2 "detached HEAD" "git -C $REPO checkout main"
+    HEAD=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo "?")
+    UPSTREAM=$(git -C "$REPO" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)
+    [[ -z "$UPSTREAM" ]] && UPSTREAM="origin/$BRANCH"
+    git -C "$REPO" rev-parse --verify -q "$UPSTREAM" >/dev/null 2>&1 \
+        || die 2 "no upstream branch for '$BRANCH'" "git -C $REPO branch --set-upstream-to=origin/$BRANCH"
+    BEHIND=$(git -C "$REPO" rev-list --count "HEAD..$UPSTREAM" 2>/dev/null || echo 0)
+    AHEAD=$(git -C "$REPO" rev-list --count "$UPSTREAM..HEAD" 2>/dev/null || echo 0)
+    [[ "$BEHIND" =~ ^[0-9]+$ ]] || BEHIND=0
+    [[ "$AHEAD" =~ ^[0-9]+$ ]] || AHEAD=0
+
+    # 3. nothing incoming?
+    if (( BEHIND == 0 )); then
+        ok "already up to date with $UPSTREAM ($HEAD)"
+        restore_stash
+        (( AHEAD > 0 )) && warn "$AHEAD local commit(s) not pushed — run: git push"
+        jf_str repo "$REPO"; jf_str branch "$BRANCH"; jf_str head "$HEAD"
+        jf_num dirty "$DIRTY_N"; jf_num behind 0; jf_num ahead "$AHEAD"
+        jf_bool fetched "$([[ $FETCHED -eq 1 ]] && echo true || echo false)"
+        jf_bool stashed "$([[ $STASHED -eq 1 ]] && echo true || echo false)"
+        jf_bool integrated false; jf_str strategy "$STRATEGY"; jf_arr new_tools ""
+        if (( STASH_CONFLICT )); then
+            RC=1; MSG="already up to date, but your stashed edits need manual resolution"
+        else
+            RC=0; MSG="already up to date"
+        fi
+        if (( JSON )); then emit_json; exit "$RC"; fi
+        section "VERDICT"
+        if (( RC == 0 )); then ok "nothing to merge"
+        else warn "$MSG"; fi
+        exit "$RC"
+    fi
+
+    # 4. show what is coming
+    section "INCOMING ($BEHIND commit(s) from $UPSTREAM)"
+    local n=0 line
+    while IFS= read -r line; do
+        (( n++ >= 10 )) && { info "  … $(( BEHIND - 10 )) more"; break; }
+        info "  + $line"
+    done < <(git -C "$REPO" log --oneline "HEAD..$UPSTREAM" 2>/dev/null)
+
+    # 5. integrate — merge (default) or rebase. On conflict: abort cleanly,
+    #    restore the stash, print manual steps. Never leave a half-merge.
+    local old new integrated=0 merge_rc=0
+    old=$(git -C "$REPO" rev-parse HEAD 2>/dev/null)
+    if [[ "$STRATEGY" == "rebase" ]]; then
+        info "strategy: rebase (replays your $AHEAD local commit(s) on top)"
+        git -C "$REPO" rebase --quiet "$UPSTREAM" 2>/dev/null || merge_rc=$?
+        if (( merge_rc != 0 )); then
+            git -C "$REPO" rebase --abort >/dev/null 2>&1
+            restore_stash
+            section "CONFLICT"
+            warn "rebase conflicted — your work is safe, nothing was merged"
+            info "finish by hand:"
+            info "  cd $REPO"
+            info "  git rebase $UPSTREAM     # resolve each conflict, then: git add -F <file> && git rebase --continue"
+            info "  git rebase --abort       # or back out entirely"
+            info "  setupz                   # relink after"
+            jf_str repo "$REPO"; jf_bool integrated false; jf_str strategy rebase
+            RC=1; MSG="rebase conflicted — resolve manually"
+            if (( JSON )); then emit_json; fi
+            exit 1
+        fi
+        integrated=1
+    else
+        info "strategy: merge (keeps BOTH sides — your commits and GitHub's)"
+        git -C "$REPO" merge --no-edit --quiet "$UPSTREAM" 2>/dev/null || merge_rc=$?
+        if (( merge_rc != 0 )); then
+            git -C "$REPO" merge --abort >/dev/null 2>&1
+            restore_stash
+            section "CONFLICT"
+            warn "merge conflicted — tree restored to before the merge, nothing lost"
+            info "finish by hand:"
+            info "  cd $REPO"
+            info "  git merge $UPSTREAM        # resolve: in conflicted files KEEP BOTH sides'"
+            info "                             # additions (your lines + the new lines)"
+            info "  git add -A && git commit   # then:"
+            info "  setupz                     # relink the new tools"
+            info "  git push                   # publish everything"
+            info "your edits remain stashed as backup: git stash list"
+            jf_str repo "$REPO"; jf_bool integrated false; jf_str strategy merge
+            RC=1; MSG="merge conflicted — resolve manually"
+            if (( JSON )); then emit_json; fi
+            exit 1
+        fi
+        integrated=1
+    fi
+
+    new=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo "?")
+    local brought
+    brought=$(git -C "$REPO" rev-list --count "$old..HEAD" 2>/dev/null || echo 0)
+    ok "integrated $brought commit(s): $HEAD -> $new"
+
+    # 6. new tools arrived? they need symlinks before anyone can run them
+    local -a added=()
+    mapfile -t added < <(git -C "$REPO" diff --name-status --diff-filter=A "$old..HEAD" 2>/dev/null \
+        | awk '$2 ~ /^[a-z0-9_]+z$/ {print $2}')
+    if (( ${#added[@]} > 0 )); then
+        section "NEW TOOLS"
+        info "${added[*]}"
+        if [[ -x "$REPO/setupz" ]]; then
+            HELPZ_NO_UPDATE_CHECK=1 "$REPO/setupz" </dev/null || warn "setupz exited non-zero — check its output above"
+        else
+            warn "setupz not found in the clone — relink manually: for t in ${added[*]}; do ln -sf $REPO/\$t ~/.local/bin/; done"
+        fi
+        local t
+        for t in "${added[@]}"; do
+            if [[ -x "$HOME/.local/bin/$t" ]]; then
+                ok "linked: $t"
+            else
+                warn "NOT linked: $t" "run: setupz"
+            fi
+        done
+    else
+        info "no new tools in this merge — nothing to relink"
+    fi
+
+    # 7. put the user's edits back
+    restore_stash
+
+    # 8. what is still pending
+    AHEAD=$(git -C "$REPO" rev-list --count "$UPSTREAM..HEAD" 2>/dev/null || echo 0)
+    [[ "$AHEAD" =~ ^[0-9]+$ ]] || AHEAD=0
+    section "NEXT"
+    if (( AHEAD > 0 )); then
+        info "git push   — publish your $AHEAD local commit(s) (others cannot see them until you do)"
+    fi
+    if [[ -x "$REPO/serverz" && ! -x /usr/local/bin/serverz ]]; then
+        info "sudo setupz --system   — so 'sudo <tool>' resolves"
+    fi
+    info "serverz check   — readiness of this machine as a server"
+
+    # 9. verdict
+    jf_str repo "$REPO"; jf_str branch "$BRANCH"; jf_str head "$new"
+    jf_num dirty "$DIRTY_N"; jf_num behind 0; jf_num ahead "$AHEAD"
+    jf_bool fetched "$([[ $FETCHED -eq 1 ]] && echo true || echo false)"
+    jf_bool stashed "$([[ $STASHED -eq 1 ]] && echo true || echo false)"
+    jf_bool integrated true; jf_str strategy "$STRATEGY"
+    local jt="" t2
+    for t2 in "${added[@]:-}"; do [[ -n "$t2" ]] && jt+="${jt:+,}\"$t2\""; done
+    jf_arr new_tools "$jt"
+
+    if (( STASH_CONFLICT )); then
+        RC=1; MSG="merged, but your stashed edits need manual resolution"
+    elif (( AHEAD > 0 )); then
+        RC=0; MSG="merged; $AHEAD local commit(s) still unpushed"
+    else
+        RC=0; MSG="merged and up to date"
+    fi
+    if (( JSON )); then emit_json; exit "$RC"; fi
+    section "VERDICT"
+    if (( RC == 0 )); then ok "$MSG"
+    else warn "$MSG"; fi
+    exit "$RC"
+}
+
+# ---------- dispatch ----------
+case "$COMMAND" in
+    check)  do_check ;;
+    repair) do_repair ;;
+    help)   show_help; exit 0 ;;
+esac

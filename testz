@@ -98,6 +98,7 @@ declare -A TOOL_ARGS=(
   [allz]="--help"
   [installz]="--status"
   [setupz]="--check"
+  [mergez]="--check"
 )
 
 # A tool that is listed in .gitignore is a PERSONAL tool — it lives on this
@@ -309,7 +310,7 @@ section "7 · ONE-PAGE MODE"
 # than the report would mean the flag does nothing).
 PAGED_OFF=" pushz pullz clonez installz setupz cleanupz bootablez runz
             allz timingz benchmarkz testz livez checkz chartz searchz studyz
-            aiz kernelz hardenz abusez serverz temperaturez syncz "
+            aiz kernelz hardenz abusez serverz temperaturez syncz mergez "
 PAGE_ROWS="${LINES:-24}"
 (( PAGE_ROWS < 20 )) && PAGE_ROWS=24
 while IFS= read -r t; do

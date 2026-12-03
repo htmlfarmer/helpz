@@ -76,6 +76,7 @@ terminal gets more. See [PAGE-MODE.md](PAGE-MODE.md) for the internals.
 | `loginz` | Bad-login analyst: who knocked, did they get in, what next |
 | `logz` | System log scanner (errors & warnings) |
 | `memoryz` | RAM / memory subsystem diagnostic — plus the exact DDR type, speed, timings & part numbers of every module (SPD, no root) |
+| `mergez` | Repair a stuck clone: stash local work, merge origin, relink new tools — the fix for "divergent branches" |
 | `networkz` | Comprehensive network diagnostic — plus adapter chipsets/IDs, drivers, link rates and the full Wi-Fi radio spec |
 | `nextz` | "What should I run next?" — prescriptive router over recent findings |
 | `pciz` | PCI/PCIe bus diagnostic |
