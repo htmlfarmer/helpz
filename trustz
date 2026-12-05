@@ -219,9 +219,9 @@ if [[ "${TRUSTZ_AUTO_YES:-0}" -eq 1 ]]; then
 elif [[ "${PG_ACTIVE:-0}" == "1" ]]; then
     # One-page mode captures stdout AND stderr, so a prompt printed normally
     # would be buried in the report file: the reader would be asked a question
-    # they cannot see, and the tool would sit there. Ask on the terminal
-    # itself — where the question belongs — then read the answer.
-    { printf '  Approve? [y/N] ' > /dev/tty; } 2>/dev/null || true
+    # they cannot see, and the tool would sit there. pg_prompt asks on the
+    # terminal itself — where the question belongs — then read the answer.
+    pg_prompt '  Approve? [y/N] '
     read -r ans || ans=""
 else
     read -r -p "  Approve? [y/N] " ans || ans=""

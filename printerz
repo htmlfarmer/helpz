@@ -1551,7 +1551,10 @@ fix_cups() {
                  "re-run with: printerz --fix --yes   (or run it interactively)"
             return 1
         fi
-        printf "  ${C_DIM}proceed? [y/N] ${C_RESET}"
+        # pg_prompt, not printf: page mode has already redirected stdout+stderr
+        # to a file, so a normal printf would hide this question and `read`
+        # below would hang forever. --fix no longer pages; this is belt+braces.
+        pg_prompt "  ${C_DIM}proceed? [y/N] ${C_RESET}"
         read -r ans
         if [[ ! "$ans" =~ ^[Yy]$ ]]; then
             info "cancelled — nothing changed"

@@ -241,7 +241,10 @@ if (( FIX )); then
     fi
     printf "  ${C_BOLD}will install:${C_RESET} %s\n" "${UNIQ_PKGS[*]}"
     if (( ! ASSUME_YES )); then
-        printf "  ${C_DIM}proceed? [y/N] ${C_RESET}"
+        # pg_prompt, not printf: page mode redirects stdout+stderr into the
+        # report file, so a normal printf would hide this question and `read`
+        # would hang forever waiting for an answer nobody could see.
+        pg_prompt "  ${C_DIM}proceed? [y/N] ${C_RESET}"
         read -r ans
         [[ "$ans" =~ ^[Yy]$ ]] || { info "cancelled — nothing installed"; exit 0; }
     fi

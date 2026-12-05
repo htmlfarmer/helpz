@@ -224,6 +224,12 @@ pg_init() {
         case "$a" in
             -h|--help|-help|--version) return 1 ;;
             -a|--all|-v|--verbose|--no-page|--plain|--json|-j|--machine|--no-color) return 1 ;;
+            # --fix MUTATES and then asks a y/N question. Page mode redirects
+            # stdout AND stderr into the report file, so both the plan and the
+            # prompt would be written where nobody can see them while `read`
+            # blocks forever for an answer that was never shown. Flag-scoped
+            # twin of PG_ACTION_TOOLS: actions don't page.
+            --fix) return 1 ;;
             --page|--brief) PG_FORCE=1 ;;
         esac
     done
@@ -307,6 +313,20 @@ pg_restore() {
     if [[ -t 9 ]]; then printf '\r\033[2K' >&9; fi
     exec 1>&9 2>&8 9>&- 8>&-
     return 0
+}
+
+# pg_prompt <text> — ask an interactive question where the reader can see it.
+# If stdout was captured (page mode) or redirected to a file, a prompt printed
+# normally lands in that file and the `read` after it waits forever for an
+# answer to a question nobody was shown. Ask on the controlling terminal
+# whenever we are about to read the answer from it. trustz already did this
+# inline; this is the shared form, so a new tool cannot get it wrong.
+pg_prompt() {
+    if [[ -t 0 ]]; then
+        { printf '%s' "$1" > /dev/tty; } 2>/dev/null || printf '%s' "$1"
+    else
+        printf '%s' "$1"
+    fi
 }
 
 # ============================================================================
