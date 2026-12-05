@@ -101,7 +101,20 @@ scan_content() {
     [[ -z "$SECRET_RE" ]] && return 0
     local allow="" top
     top=$(git rev-parse --show-toplevel 2>/dev/null || echo .)
-    [[ -r "$top/.secret-guard-ignore" ]] && allow=$(cat "$top/.secret-guard-ignore")
+    # Use guard_allow(), NOT a raw cat: the allowlist carries # comments, and
+    # one of them ("...ISO checksums (bootablez verifies the") has an
+    # unbalanced paren. Feeding that to grep -E makes grep exit 2, and the
+    # `|| cat` fallback below then passes EVERY hit through unfiltered — so
+    # the allowlist silently stops applying and every documented false
+    # positive (password_encryption, the published Windows ISO checksums)
+    # blocks the push. guard_allow strips comments/blank lines first, which
+    # is what lib/guard.sh already does for the commit-time gate.
+    if declare -F guard_allow >/dev/null 2>&1; then
+        allow=$(guard_allow "$top")
+    else
+        [[ -r "$top/.secret-guard-ignore" ]] && \
+            allow=$(grep -vE '^[[:space:]]*(#|$)' "$top/.secret-guard-ignore" 2>/dev/null || true)
+    fi
     HITS=$(git grep -niE -e "$SECRET_RE" $PUSH_TREES -- 2>/dev/null \
       | grep -vE "GUARD_SECRET_RE='-----|SEC_GREP='-----|HIST_PATTERNS='\(" \
       | grep -viE 'EXAMPLE|CHANGE[_-]?ME|PLACEHOLDER|YOUR[_-]|dummy|sample|template|xxxx|yyyy|<[^>]*>|\$\{|<your|insecure[_-]|your-' \
