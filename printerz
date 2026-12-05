@@ -27,6 +27,8 @@
 #   ./printerz --no-color              # Plain output
 #   ./printerz --json                  # Machine-readable summary
 #   ./printerz --debug                  # Verbose debug mode
+#   ./printerz --fix                    # Repair CUPS: enable + start, then verify
+#   ./printerz --fix --yes              # Fix without the confirmation prompt
 #
 # Quick tests:
 #   lpstat -t          # Show all printers and their status
@@ -71,6 +73,8 @@ JOBS_MODE=0
 SERVICES_MODE=0
 POEM_MODE=0
 SHARING_MODE=0
+FIX_MODE=0
+ASSUME_YES=0
 HOSTNAME_SHORT=$(hostname -s 2>/dev/null || echo "host")
 START_TS=$(date +%s)
 WARNINGS=0
@@ -91,6 +95,19 @@ init_colors
 
 # ---------- Helpers ----------
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# systemctl is-active / is-enabled print the state ("inactive", "disabled",
+# "static"…) and STILL exit non-zero for most states, so
+# `(systemctl is-active x || echo unknown)` yields "inactive\nunknown" and
+# every message built from it wraps onto two lines. Read the state and fall
+# back only when nothing was printed.
+unit_state() { # unit_state <is-active|is-enabled> <unit>
+    local v
+    # "$1" is a systemctl SUBCOMMAND (is-active/is-enabled), not a binary —
+    # running it bare would exec a non-existent "is-active".
+    v=$(systemctl "$1" "$2" 2>/dev/null)
+    printf '%s' "${v:-unknown}"
+}
 
 debug() {
     [[ $DEBUG_MODE -eq 1 ]] && echo "  [DEBUG] $1" || true
@@ -182,8 +199,12 @@ while [[ $# -gt 0 ]]; do
         --services)    SERVICES_MODE=1 ;;
         --poem)        POEM_MODE=1 ;;
         --sharing)     SHARING_MODE=1 ;;
+        --fix)         FIX_MODE=1 ;;
+        --yes|-y)      ASSUME_YES=1 ;;
         -h|--help)
-            sed -n '10,40p' "$0"
+            # Print the whole header block: from the opening rule to the
+            # closing one, so adding usage lines never desyncs the range.
+            sed -n '6,/^# =\{20,\}$/p' "$0"
             exit 0
             ;;
         --) shift; break ;;
@@ -453,10 +474,9 @@ check_cups_service() {
     section "CUPS SERVICE STATUS"
 
     if have systemctl; then
-        local cups_active
-        cups_active=$(systemctl is-active cups 2>/dev/null || echo "unknown")
-        local cups_enabled
-        cups_enabled=$(systemctl is-enabled cups 2>/dev/null || echo "unknown")
+        local cups_active cups_enabled
+        cups_active=$(unit_state is-active cups)
+        cups_enabled=$(unit_state is-enabled cups)
 
         if [[ "$cups_active" == "active" ]]; then
             ok "CUPS service is ACTIVE"
@@ -1289,15 +1309,15 @@ manage_services() {
 
     echo "  Main CUPS service:"
     local cups_active cups_enabled
-    cups_active=$(systemctl is-active cups 2>/dev/null || echo "unknown")
-    cups_enabled=$(systemctl is-enabled cups 2>/dev/null || echo "unknown")
+    cups_active=$(unit_state is-active cups)
+    cups_enabled=$(unit_state is-enabled cups)
     echo "    Active:  $cups_active"
     echo "    Enabled: $cups_enabled"
 
     echo ""
     echo "  CUPS browser daemon (network discovery):"
     local browsed_active
-    browsed_active=$(systemctl is-active cups-browsed 2>/dev/null || echo "unknown")
+    browsed_active=$(unit_state is-active cups-browsed)
     echo "    Active: $browsed_active"
 
     echo ""
@@ -1366,6 +1386,244 @@ manage_services() {
     echo "  If printer not found after adding:"
     echo "    sudo systemctl restart cups"
     echo "    sudo systemctl restart cups-browsed"
+}
+
+# ---------- serverz interference detection ----------
+# serverz apply disables DESKTOP_SVCS=(bluetooth cups cups-browsed cups.socket
+# ModemManager) and records what it changed in ~/.serverz/state so that
+# `serverz revert` can undo it. Units that were ALREADY off when apply ran are
+# logged as "already off" and never added to that list — so revert can never
+# restore them. That is how a desktop ends up with a dead printer and a revert
+# that reports success.
+#
+# Sets: SERVERZ_STATE (path or ""), SERVERZ_DISABLED (the recorded list)
+SERVERZ_STATE=""
+SERVERZ_DISABLED=""
+
+serverz_locate_state() {
+    SERVERZ_STATE=""
+    local candidate="$HOME/.serverz/state"
+    # Under sudo, $HOME may be root's — prefer the invoking user's state.
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        local uhome
+        uhome=$(getent passwd "$SUDO_USER" | cut -d: -f6 2>/dev/null)
+        [[ -r "$uhome/.serverz/state" ]] && candidate="$uhome/.serverz/state"
+    fi
+    [[ -r "$candidate" ]] && SERVERZ_STATE="$candidate"
+    SERVERZ_DISABLED=""
+    [[ -n "$SERVERZ_STATE" ]] || return 1
+    SERVERZ_DISABLED=$(grep -E '^disabled=' "$SERVERZ_STATE" 2>/dev/null | head -1 | cut -d= -f2-)
+    return 0
+}
+
+# True when this box looks like a desktop that serverz was pointed at:
+# state file present AND a CUPS unit currently off.
+check_serverz_interference() {
+    serverz_locate_state || return 1
+    local s
+    for s in cups cups.socket cups-browsed; do
+        if [[ "$(systemctl is-active "$s" 2>/dev/null)" != "active" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Report the interference inside the normal scan.
+report_serverz_interference() {
+    check_serverz_interference || return 0
+    section "SERVERZ INTERFERENCE"
+    local when
+    when=$(grep -E '^# serverz state' "$SERVERZ_STATE" 2>/dev/null | head -1)
+    info "${when:-serverz state found}: $SERVERZ_STATE"
+
+    # Which of serverz's desktop list are off right now, and whether the state
+    # file actually recorded them (it usually did not — that is the bug).
+    local off="" recorded="" s
+    for s in cups cups.socket cups-browsed ModemManager bluetooth; do
+        if [[ "$(systemctl is-active "$s" 2>/dev/null)" != "active" ]]; then
+            off="$off $s"
+            if [[ " $SERVERZ_DISABLED " == *" $s "* ]]; then
+                recorded="$recorded $s"
+            fi
+        fi
+    done
+
+    if [[ -z "$off" ]]; then
+        ok "serverz state present but all desktop daemons are running"
+        return 0
+    fi
+
+    warn "serverz-disabled units still off:$off" \
+         "serverz apply turns these off; it targets servers, not desktops"
+
+    # The specific trap: off but NOT recorded, so revert cannot restore them.
+    local unrecorded=""
+    for s in $off; do
+        [[ " $SERVERZ_DISABLED " == *" $s "* ]] || unrecorded="$unrecorded $s"
+    done
+    if [[ -n "$unrecorded" ]]; then
+        crit "not in state's disabled= list:$unrecorded" \
+             "'serverz revert' cannot restore these — re-enable by hand or run: printerz --fix"
+    else
+        info "all recorded in state — 'serverz revert' would restore them"
+    fi
+}
+
+# ---------- fix ----------
+# Repair CUPS by enabling and starting it, then verify the scheduler actually
+# answers. Deliberately narrow: it does not touch queues, PPDs or network
+# config, because those are not what "printer stopped working" usually means.
+fix_cups() {
+    section "FIX"
+
+    if ! have systemctl; then
+        crit "systemctl not available" "start CUPS by hand: sudo cupsd -f"
+        return 1
+    fi
+
+    local -a plan=()
+    local -a units=()
+    local s st ac
+
+    for s in cups cups.socket cups-browsed; do
+        # LoadState, not `systemctl status`: status exits 3 for a unit that is
+        # present but inactive, which would look identical to "not installed".
+        if [[ "$(systemctl show -p LoadState --value "$s" 2>/dev/null)" == "not-found" ]]; then
+            info "$s not installed — skipped"
+            continue
+        fi
+        units+=("$s")
+        st=$(unit_state is-enabled "$s")
+        ac=$(unit_state is-active "$s")
+        if [[ "$st" != "enabled" ]]; then
+            plan+=("enable $s (currently $st)")
+        fi
+        if [[ "$ac" != "active" ]]; then
+            plan+=("start $s (currently $ac)")
+        fi
+    done
+
+    if [[ ${#units[@]} -eq 0 ]]; then
+        crit "no CUPS units found on this system" \
+             "install CUPS: sudo apt install cups"
+        return 1
+    fi
+
+    if [[ ${#plan[@]} -eq 0 ]]; then
+        ok "CUPS already enabled and active — nothing to do"
+        if ! have lpstat || ! lpstat -r 2>/dev/null | grep -q "scheduler is running"; then
+            warn "but the scheduler does not answer lpstat" \
+                 "try: sudo systemctl restart cups"
+            return 1
+        fi
+        return 0
+    fi
+
+    # Name the cause before changing anything.
+    if check_serverz_interference; then
+        warn "cause: serverz was applied to this machine" \
+             "it disables cups/cups.socket/cups-browsed as 'desktop weight'"
+        if [[ -n "$SERVERZ_DISABLED" ]]; then
+            local unrecorded=""
+            for s in cups cups.socket cups-browsed; do
+                if [[ "$(systemctl is-active "$s" 2>/dev/null)" != "active" \
+                   && " $SERVERZ_DISABLED " != *" $s "* ]]; then
+                    unrecorded="$unrecorded $s"
+                fi
+            done
+            [[ -n "$unrecorded" ]] && \
+                info "also missing from state (revert can't fix):$unrecorded"
+        fi
+        warn "serverz apply will disable these again" \
+             "run it only on real servers, or drop cups from its DESKTOP_SVCS"
+    fi
+
+    printf "  ${C_BOLD}plan:${C_RESET}\n"
+    local p
+    for p in "${plan[@]}"; do
+        printf "    ${C_DIM}·${C_RESET} %s\n" "$p"
+    done
+
+    if (( ! ASSUME_YES )); then
+        if [[ ! -t 0 ]]; then
+            crit "confirmation needed but stdin is not a TTY" \
+                 "re-run with: printerz --fix --yes   (or run it interactively)"
+            return 1
+        fi
+        printf "  ${C_DIM}proceed? [y/N] ${C_RESET}"
+        read -r ans
+        if [[ ! "$ans" =~ ^[Yy]$ ]]; then
+            info "cancelled — nothing changed"
+            return 0
+        fi
+    fi
+
+    # Privileges: reuse cached sudo, run directly as root, else ask for a
+    # password only if we actually have a terminal to ask on.
+    local SUDO=""
+    if [[ $EUID -eq 0 ]]; then
+        SUDO=""
+    elif sudo -n true 2>/dev/null; then
+        SUDO="sudo"
+    elif [[ -t 0 && -t 2 ]] && sudo -v 2>/dev/null; then
+        SUDO="sudo"
+    else
+        crit "needs root and no sudo is available in this shell" \
+             "run: sudo printerz --fix"
+        return 1
+    fi
+
+    local failed=0
+    for s in "${units[@]}"; do
+        if $SUDO systemctl enable --now "$s" 2>/dev/null; then
+            ok "$s enabled + started"
+        else
+            # enable --now can fail on a static/alias unit with no [Install]
+            # section; starting it is still the useful half.
+            if $SUDO systemctl start "$s" 2>/dev/null; then
+                ok "$s started (not enable-able — no [Install] section)"
+            else
+                crit "could not start $s" "check: sudo journalctl -u $s -n 50"
+                failed=1
+            fi
+        fi
+    done
+
+    # Verify the scheduler really answers before claiming success.
+    printf "\n  ${C_BOLD}verify:${C_RESET}\n"
+    local tries ok_sched=0
+    for tries in 1 2 3 4 5; do
+        if have lpstat && lpstat -r 2>/dev/null | grep -q "scheduler is running"; then
+            ok_sched=1
+            break
+        fi
+        sleep 1
+    done
+
+    if (( ok_sched )); then
+        ok "scheduler is running"
+        local n
+        n=$(lpstat -p 2>/dev/null | grep -c '^printer ' || true)
+        if [[ "${n:-0}" -gt 0 ]]; then
+            ok "$n printer queue(s) available"
+            lpstat -p 2>/dev/null | sed -n 's/^printer /    /p'
+        else
+            warn "scheduler up but no queues configured" \
+                 "add one: sudo lpadmin -p NAME -v ipp://printer/ipp/print -E"
+        fi
+        local dflt
+        dflt=$(lpstat -d 2>/dev/null | sed 's/.*: //')
+        [[ -n "$dflt" ]] && info "default printer: $dflt"
+        printf "\n  ${C_GREEN}✓ printing should work now${C_RESET}\n"
+        printf "  ${C_DIM}test: lpstat -t   or   printerz --poem${C_RESET}\n"
+    else
+        crit "scheduler still not answering" \
+             "check: sudo systemctl status cups && sudo journalctl -u cups -n 50"
+        failed=1
+    fi
+
+    return $failed
 }
 
 # ---------- Detect Connection Type ----------
@@ -1468,6 +1726,20 @@ main() {
         exit 0
     fi
 
+    if [[ $FIX_MODE -eq 1 ]]; then
+        # --fix runs the diagnosis first so the plan is grounded in what is
+        # actually wrong, then repairs and verifies.
+        check_cups_service
+        detect_printers
+        report_serverz_interference
+        local rc=0
+        fix_cups || rc=$?
+        if [[ "$JSON_OUT" == "1" ]]; then
+            json_output >&4
+        fi
+        exit $rc
+    fi
+
     if [[ $FULL_LPSTAT -eq 1 ]]; then
         full_lpstat
         exit 0
@@ -1483,6 +1755,7 @@ main() {
     check_queues
     check_ports
     check_network
+    report_serverz_interference
 
     if [[ $DEEP_SCAN -eq 1 ]]; then
         deep_log_scan
@@ -1516,6 +1789,9 @@ main() {
     printerz_findings
     echo ""
     echo "  Run './printerz --manual' for testing instructions"
+    if check_serverz_interference; then
+        echo "  Run './printerz --fix' to repair CUPS (serverz disabled it)"
+    fi
 
     if [[ "$JSON_OUT" == "1" ]]; then
         json_output >&4
