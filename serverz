@@ -692,14 +692,61 @@ SystemMaxUse=500M'
     if (( ! DRY_RUN )); then
         local state_dir="$HOME/.serverz" state_file="$HOME/.serverz/state"
         mkdir -p "$state_dir" 2>/dev/null
+
+        # A second `apply` must not destroy the first one's baseline. The
+        # machine now LOOKS already-transformed — target is multi-user.target,
+        # cups is already off — so re-recording the current values would tell
+        # revert to "restore" server mode on a desktop, and units disabled by
+        # the first run would drop out of the list entirely (they hit the
+        # "already off" branch above and never reach DISABLED). Merge with any
+        # existing state instead of overwriting it.
+        local prev_target="" prev_dm="" prev_disabled="" prev_pers="" prev_kinst="" prev_files=""
+        if [[ -r "$state_file" ]]; then
+            local pk pv
+            while IFS='=' read -r pk pv; do
+                case "$pk" in
+                    target_was)              prev_target="$pv" ;;
+                    dm)                      prev_dm="$pv" ;;
+                    disabled)                prev_disabled="$pv" ;;
+                    nvidia_persistenced_was) prev_pers="$pv" ;;
+                    kernel_installed)        prev_kinst="$pv" ;;
+                    files)                   prev_files="$pv" ;;
+                esac
+            done < <(grep -v '^#' "$state_file" 2>/dev/null)
+        fi
+
+        # Union, preserving order, so a unit disabled by ANY run stays listed
+        # and revert can put every one of them back.
+        local -a all_disabled=() all_files=() seen_d=" " seen_f=" "
+        local u
+        for u in $prev_disabled "${DISABLED[@]}"; do
+            [[ -z "$u" ]] && continue
+            [[ "$seen_d" == *" $u "* ]] && continue
+            seen_d="$seen_d$u "
+            all_disabled+=("$u")
+        done
+        for u in $prev_files "${FILES[@]}"; do
+            [[ -z "$u" ]] && continue
+            [[ "$seen_f" == *" $u "* ]] && continue
+            seen_f="$seen_f$u "
+            all_files+=("$u")
+        done
+
+        # Prefer the ORIGINAL baseline: what it was before the first apply.
+        [[ -n "$prev_target" ]] && TARGET_WAS="$prev_target"
+        [[ -n "$prev_dm" ]] && dm_unit="$prev_dm"
+        [[ -n "$prev_pers" ]] && pers_was="$prev_pers"
+        local kinst_out="${k_installed:-}"
+        [[ -z "$kinst_out" ]] && kinst_out="$prev_kinst"
+
         if {
             printf '# serverz state — written by `serverz apply` on %s\n' "$(date '+%F %T')"
             printf 'target_was=%s\n' "$TARGET_WAS"
             printf 'dm=%s\n' "$dm_unit"
-            printf 'disabled=%s\n' "${DISABLED[*]:-}"
+            printf 'disabled=%s\n' "${all_disabled[*]:-}"
             printf 'nvidia_persistenced_was=%s\n' "${pers_was:-unknown}"
-            printf 'kernel_installed=%s\n' "${k_installed:-}"
-            printf 'files=%s\n' "${FILES[*]:-}"
+            printf 'kernel_installed=%s\n' "$kinst_out"
+            printf 'files=%s\n' "${all_files[*]:-}"
         } > "$state_file" 2>/dev/null; then
             (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]] && chown "$SUDO_USER" "$state_file" 2>/dev/null
             ok "state recorded in $state_file (serverz revert undoes everything)"
